@@ -57,15 +57,21 @@
       <div class="article">
         <section id="getting-started">
           <h2>Getting started</h2>
-          <p class="notice"><strong>Formerly zarr-dump.</strong> Builds of hpc-inspect install both command names. Existing scripts can keep using <code>zarr-dump</code>.</p>
+          <p class="notice"><strong>Formerly zarr-dump.</strong> <a href="https://github.com/greensh16/hpc-inspect/releases/tag/v2.2.0">The v2.2.0 release</a> includes both <code>hpc-inspect</code> and <code>zarr-dump</code>. Existing scripts can keep using <code>zarr-dump</code>.</p>
+          <h3>Download a binary</h3>
+          <p>Select and extract the archive for your platform. Both commands are included.</p>
+          <ul>
+            <li><a href="https://github.com/greensh16/hpc-inspect/releases/download/v2.2.0/hpc-inspect-v2.2.0-linux-x86_64.tar.gz">Linux x86-64</a></li>
+            <li><a href="https://github.com/greensh16/hpc-inspect/releases/download/v2.2.0/hpc-inspect-v2.2.0-macos-arm64.tar.gz">macOS Apple Silicon</a></li>
+          </ul>
+          <p>Use <a href="https://github.com/greensh16/hpc-inspect/releases/download/v2.2.0/SHA256SUMS">SHA256SUMS</a> to verify the downloaded archive.</p>
+          <pre data-copy><code>./hpc-inspect --version</code></pre>
           <h3>Install with Cargo</h3>
-          <p>Rust 1.88 or newer is required. This command installs the source revision that introduced the new name.</p>
+          <p>Rust 1.88 or newer is required to build and install both commands from the release tag.</p>
           <pre data-copy><code>cargo install --git https://github.com/greensh16/hpc-inspect.git \
-  --rev 892b75012f72ec97e13088548b5e20803adac000 --locked
+  --tag v2.2.0 --locked
 hpc-inspect --help</code></pre>
           <p>If Cargo finds a <code>zarr-dump</code> executable from an earlier install, add <code>--force</code> to the install command to replace it with the compatible build.</p>
-          <h3>Download a binary</h3>
-          <p>The <a href="https://github.com/greensh16/hpc-inspect/releases/tag/v2.1.0">v2.1.0 release</a> provides Linux x86-64 and macOS Apple Silicon archives under the original name. Extract the archive and use <code>zarr-dump</code> with the same arguments as the examples below.</p>
           <h3>Inspect a store</h3>
           <pre data-copy><code>hpc-inspect climate.zarr
 hpc-inspect climate.zarr -c
