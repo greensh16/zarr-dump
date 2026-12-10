@@ -14,7 +14,7 @@ fn create_sample_store(temp_dir: &Path) -> std::io::Result<()> {
     let zattrs_content = r#"{
         "title": "Sample Climate Dataset",
         "institution": "Test University",
-        "source": "zarr-dump integration test",
+        "source": "hpc-inspect integration test",
         "history": "Created for testing"
     }"#;
     fs::write(temp_dir.join(".zattrs"), zattrs_content)?;
@@ -139,11 +139,11 @@ fn test_cli_with_hierarchical_store() {
     create_sample_store(store_path).expect("Failed to create sample store");
 
     // Run the binary
-    let output = Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+    let output = Command::new(env!("CARGO_BIN_EXE_hpc-inspect"))
         .arg(store_path.to_str().unwrap())
         .arg("--no-color")
         .output()
-        .expect("Failed to execute zarr-dump");
+        .expect("Failed to execute hpc-inspect");
 
     // Check that the command succeeded
     assert!(
@@ -246,11 +246,11 @@ fn test_cli_with_consolidated_store() {
     create_consolidated_store(store_path).expect("Failed to create consolidated store");
 
     // Run the binary
-    let output = Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+    let output = Command::new(env!("CARGO_BIN_EXE_hpc-inspect"))
         .arg(store_path.to_str().unwrap())
         .arg("--no-color")
         .output()
-        .expect("Failed to execute zarr-dump");
+        .expect("Failed to execute hpc-inspect");
 
     // Check that the command succeeded
     assert!(
@@ -291,11 +291,11 @@ fn test_cli_cf_check() {
 
     create_sample_store(store_path).expect("Failed to create sample store");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+    let output = Command::new(env!("CARGO_BIN_EXE_hpc-inspect"))
         .arg("cf-check")
         .arg(store_path.to_str().unwrap())
         .output()
-        .expect("Failed to execute zarr-dump cf-check");
+        .expect("Failed to execute hpc-inspect cf-check");
 
     assert!(
         output.status.success(),
@@ -311,10 +311,10 @@ fn test_cli_cf_check() {
 
 #[test]
 fn test_cli_with_nonexistent_path() {
-    let output = Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+    let output = Command::new(env!("CARGO_BIN_EXE_hpc-inspect"))
         .arg("/nonexistent/path")
         .output()
-        .expect("Failed to execute zarr-dump");
+        .expect("Failed to execute hpc-inspect");
 
     // Should fail with non-zero exit code
     assert!(!output.status.success());
@@ -334,10 +334,10 @@ fn test_cli_with_invalid_zarr_store() {
     // Create an empty directory (not a valid Zarr store)
     // No .zarray, .zgroup, or .zmetadata files
 
-    let output = Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+    let output = Command::new(env!("CARGO_BIN_EXE_hpc-inspect"))
         .arg(store_path.to_str().unwrap())
         .output()
-        .expect("Failed to execute zarr-dump");
+        .expect("Failed to execute hpc-inspect");
 
     // Should fail with non-zero exit code
     assert!(!output.status.success());
@@ -357,10 +357,10 @@ fn test_cli_color_output() {
     create_sample_store(store_path).expect("Failed to create sample store");
 
     // Run without --no-color flag
-    let output = Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+    let output = Command::new(env!("CARGO_BIN_EXE_hpc-inspect"))
         .arg(store_path.to_str().unwrap())
         .output()
-        .expect("Failed to execute zarr-dump");
+        .expect("Failed to execute hpc-inspect");
 
     assert!(output.status.success());
 
@@ -381,11 +381,11 @@ fn test_cli_no_color_output() {
     create_sample_store(store_path).expect("Failed to create sample store");
 
     // Run with --no-color flag
-    let output = Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+    let output = Command::new(env!("CARGO_BIN_EXE_hpc-inspect"))
         .arg(store_path.to_str().unwrap())
         .arg("--no-color")
         .output()
-        .expect("Failed to execute zarr-dump");
+        .expect("Failed to execute hpc-inspect");
 
     assert!(output.status.success());
 
@@ -405,11 +405,11 @@ fn test_cli_variable_attributes() {
 
     create_sample_store(store_path).expect("Failed to create sample store");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+    let output = Command::new(env!("CARGO_BIN_EXE_hpc-inspect"))
         .arg(store_path.to_str().unwrap())
         .arg("--no-color")
         .output()
-        .expect("Failed to execute zarr-dump");
+        .expect("Failed to execute hpc-inspect");
 
     assert!(output.status.success());
 
@@ -483,11 +483,11 @@ fn test_dimension_inference_integration() {
     fs::write(store_path.join("var2").join(".zattrs"), var2_zattrs)
         .expect("Failed to write var2 .zattrs");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+    let output = Command::new(env!("CARGO_BIN_EXE_hpc-inspect"))
         .arg(store_path.to_str().unwrap())
         .arg("--no-color")
         .output()
-        .expect("Failed to execute zarr-dump");
+        .expect("Failed to execute hpc-inspect");
 
     assert!(output.status.success());
 
@@ -518,7 +518,7 @@ fn write_json(root: &Path, key: &str, value: &Value) {
 }
 
 fn dump(root: &Path, args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+    let output = Command::new(env!("CARGO_BIN_EXE_hpc-inspect"))
         .arg(root)
         .arg("--no-color")
         .args(args)
@@ -533,7 +533,7 @@ fn dump(root: &Path, args: &[&str]) -> String {
 }
 
 fn cf_report(root: &Path) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+    let output = Command::new(env!("CARGO_BIN_EXE_hpc-inspect"))
         .arg("cf-check")
         .arg(root)
         .output()
