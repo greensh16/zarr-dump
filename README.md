@@ -8,7 +8,7 @@ Read metadata and coordinates from local Zarr v2/v3, NetCDF, Parquet, CSV, and T
 
 ## Install
 
-Download a Linux x86-64 or macOS Apple Silicon binary from [GitHub Releases](https://github.com/greensh16/hpc-inspect/releases/latest). The v2.1.0 binaries use the `zarr-dump` command and accept the same arguments shown below. To install from source with Rust 1.88 or newer, run these commands.
+Download a Linux x86-64 or macOS Apple Silicon archive from [GitHub Releases](https://github.com/greensh16/hpc-inspect/releases/latest). Starting with v2.2.0, each archive includes `hpc-inspect` and the `zarr-dump` compatibility command. To install from source with Rust 1.88 or newer, run these commands.
 
 ```bash
 git clone https://github.com/greensh16/hpc-inspect.git
@@ -16,7 +16,7 @@ cd hpc-inspect
 cargo install --path . --locked
 ```
 
-Source installs and new release archives include both `hpc-inspect` and `zarr-dump`. Existing scripts can keep using `zarr-dump`.
+Source installs also include both commands, so existing scripts can keep using `zarr-dump`.
 
 ## Quick start
 
