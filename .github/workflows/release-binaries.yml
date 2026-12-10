@@ -3,6 +3,8 @@ name: Release binaries
 on:
   push:
     branches: ['codex/release-*']
+    tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,7 +25,7 @@ jobs:
             platform: macos-arm64
             arch: arm64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install Linux build dependencies
@@ -42,10 +44,14 @@ jobs:
           test "$(uname -m)" = "$EXPECTED_ARCH"
           cargo +stable build --locked --release --bin zarr-dump
           version=$(target/release/zarr-dump --version)
-          target/release/zarr-dump --help
+          version=${version#zarr-dump }
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            printf '::error::Tag %s does not match the binary version v%s\n' "$GITHUB_REF_NAME" "$version"
+            exit 1
+          fi
           mkdir -p dist
-          tar -czf "dist/zarr-dump-v${version#zarr-dump }-${PLATFORM}.tar.gz" -C target/release zarr-dump
-      - uses: actions/upload-artifact@v4
+          tar -czf "dist/zarr-dump-v${version}-${PLATFORM}.tar.gz" -C target/release zarr-dump
+      - uses: actions/upload-artifact@v7
         with:
           name: zarr-dump-${{ matrix.platform }}
           path: dist/*.tar.gz
