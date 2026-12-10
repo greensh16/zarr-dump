@@ -3,22 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Documentation for zarr-dump, a CLI for inspecting Zarr, NetCDF, Parquet, CSV, and TSV and exporting scientific plots.">
+  <meta name="description" content="Documentation for hpc-inspect, a CLI for inspecting Zarr, NetCDF, Parquet, CSV, and TSV and exporting scientific plots.">
   <meta name="theme-color" content="#f7f9f7">
-  <link rel="canonical" href="https://www.sgreen.au/zarr-dump/">
+  <link rel="canonical" href="https://www.sgreen.au/hpc-inspect/">
   <link rel="stylesheet" href="assets/site.css">
-  <title>zarr-dump documentation</title>
+  <title>hpc-inspect documentation</title>
   <script src="assets/copy.js" defer></script>
 </head>
 <body id="top">
   <a class="skip" href="#guide">Skip to documentation</a>
   <header class="site-header">
     <div class="shell header-inner">
-      <a class="brand" href="#top"><span class="prompt" aria-hidden="true">&gt;_</span> zarr-dump</a>
+      <a class="brand" href="#top"><span class="prompt" aria-hidden="true">&gt;_</span> hpc-inspect</a>
       <nav class="header-links" aria-label="Primary navigation">
         <a href="#getting-started">Guide</a>
         <a href="#reference">CLI reference</a>
-        <a class="repo-link" href="https://github.com/greensh16/zarr-dump">GitHub <span aria-hidden="true">↗</span></a>
+        <a class="repo-link" href="https://github.com/greensh16/hpc-inspect">GitHub <span aria-hidden="true">↗</span></a>
       </nav>
     </div>
   </header>
@@ -26,7 +26,7 @@
   <main>
     <div class="shell hero">
       <div>
-        <h1>Inspect datasets from the terminal</h1>
+        <h1>Inspect and plot scientific datasets from the terminal.</h1>
         <p>Read metadata, check CF conventions, and plot slices or table columns from local Zarr, NetCDF, Parquet, CSV, and TSV data.</p>
         <div class="hero-links">
           <a class="button primary" href="#getting-started">Get started</a>
@@ -57,19 +57,18 @@
       <div class="article">
         <section id="getting-started">
           <h2>Getting started</h2>
-          <p class="notice"><strong>New in v2.1.0.</strong> NetCDF, Parquet, CSV, and TSV support, headless PNG export, and animated GIFs are available in the <a href="https://github.com/greensh16/zarr-dump/releases/tag/v2.1.0">v2.1.0 release</a>.</p>
-          <h3>Download a binary</h3>
-          <p>Choose the Linux x86-64 or macOS Apple Silicon archive from the release assets. Extract it, then run the command below in the extracted directory. Add the binary to your <code>PATH</code> to use it from anywhere.</p>
-          <pre data-copy><code>./zarr-dump --version</code></pre>
+          <p class="notice"><strong>Formerly zarr-dump.</strong> Builds of hpc-inspect install both command names. Existing scripts can keep using <code>zarr-dump</code>.</p>
           <h3>Install with Cargo</h3>
-          <p>Building from source requires Rust 1.88 or newer. Install directly from the release tag.</p>
-          <pre data-copy><code>cargo install --git https://github.com/greensh16/zarr-dump.git \
-  --tag v2.1.0 --locked
-zarr-dump --help</code></pre>
+          <p>Rust 1.88 or newer is required. This command installs the source revision that introduced the new name.</p>
+          <pre data-copy><code>cargo install --git https://github.com/greensh16/hpc-inspect.git \
+  --rev 892b75012f72ec97e13088548b5e20803adac000 --locked
+hpc-inspect --help</code></pre>
+          <h3>Download a binary</h3>
+          <p>The <a href="https://github.com/greensh16/hpc-inspect/releases/tag/v2.1.0">v2.1.0 release</a> provides Linux x86-64 and macOS Apple Silicon archives under the original name. Extract the archive and use <code>zarr-dump</code> with the same arguments as the examples below.</p>
           <h3>Inspect a store</h3>
-          <pre data-copy><code>zarr-dump climate.zarr
-zarr-dump climate.zarr -c
-zarr-dump cf-check climate.zarr</code></pre>
+          <pre data-copy><code>hpc-inspect climate.zarr
+hpc-inspect climate.zarr -c
+hpc-inspect cf-check climate.zarr</code></pre>
         </section>
 
         <section id="formats">
@@ -86,17 +85,17 @@ zarr-dump cf-check climate.zarr</code></pre>
             </table>
           </div>
           <p>Pass a local directory for Zarr. The reader checks consolidated metadata first and falls back to the hierarchy. NetCDF supports CDF-1, CDF-2, CDF-5, and NetCDF-4. The CLI checks file signatures and extensions for NetCDF and Parquet and uses the CSV or TSV extension to select the delimiter.</p>
-          <pre data-copy><code>zarr-dump observations.nc
-zarr-dump measurements.parquet
-zarr-dump stations.csv
-zarr-dump stations.txt --format tsv</code></pre>
+          <pre data-copy><code>hpc-inspect observations.nc
+hpc-inspect measurements.parquet
+hpc-inspect stations.csv
+hpc-inspect stations.txt --format tsv</code></pre>
         </section>
 
         <section id="inspect">
           <h2>Metadata and CF checks</h2>
           <p>Zarr and NetCDF headers list dimensions, variable shapes, and attributes. The Zarr CF summary can identify axes, suggest plot dimensions, and list candidate variables. Use <code>-c</code> to print 1D coordinate values from either format. NetCDF coordinate dumps show stored values, while NetCDF plots use decoded values and mask missing cells.</p>
-          <pre data-copy><code>zarr-dump observations.nc -c
-zarr-dump cf-check observations.nc</code></pre>
+          <pre data-copy><code>hpc-inspect observations.nc -c
+hpc-inspect cf-check observations.nc</code></pre>
           <p><code>cf-check</code> samples coordinates and checks conventions, units, bounds, and related variable references. It exits with a nonzero status if it reports an <code>ERROR</code>. The checks cover a subset of the CF conventions.</p>
         </section>
 
@@ -104,38 +103,38 @@ zarr-dump cf-check observations.nc</code></pre>
           <h2>Plotting</h2>
           <h3>Zarr and NetCDF slices</h3>
           <p>Specify the vertical and horizontal dimensions in that order with <code>--plot-dims Y,X</code>. Give one zero-based <code>--slice DIM=INDEX</code> for each remaining dimension. For a grouped NetCDF variable, use its path, such as <code>/ocean/temperature</code>.</p>
-          <pre data-copy><code>zarr-dump climate.zarr --plot temperature \
+          <pre data-copy><code>hpc-inspect climate.zarr --plot temperature \
   --plot-dims lat,lon --slice time=0
 
-zarr-dump observations.nc --plot /ocean/temperature \
+hpc-inspect observations.nc --plot /ocean/temperature \
   --plot-dims y,x --slice time=0</code></pre>
           <p>In the plot window, use <kbd>Tab</kbd> to select a slice dimension and the arrow keys to step through it. <kbd>Shift</kbd> increases the step by a factor of 10, <kbd>Page Up</kbd> and <kbd>Page Down</kbd> step by 10, and <kbd>Home</kbd> and <kbd>End</kbd> jump to the first or last index. Press <kbd>Esc</kbd> or <kbd>Q</kbd> to close the window.</p>
           <h3>Parquet, CSV, and TSV columns</h3>
           <p>Supply two numeric column names, x first and y second. Use dotted paths for scalar fields inside Parquet structs. Quote names that contain commas. Rows with missing or non-finite values on either axis are skipped, and plots sample up to 100,000 valid points.</p>
-          <pre data-copy><code>zarr-dump measurements.parquet --plot depth,temperature
-zarr-dump stations.csv --plot longitude,latitude
-zarr-dump stations.tsv --plot 'time,"temperature, C"'</code></pre>
+          <pre data-copy><code>hpc-inspect measurements.parquet --plot depth,temperature
+hpc-inspect stations.csv --plot longitude,latitude
+hpc-inspect stations.tsv --plot 'time,"temperature, C"'</code></pre>
         </section>
 
         <section id="export">
           <h2>PNG and GIF exports</h2>
           <h3>Save a PNG</h3>
           <p>Add <code>--output PATH</code> to save a plot without opening a window. The output directory must already exist.</p>
-          <pre data-copy><code>zarr-dump climate.zarr --plot temperature \
+          <pre data-copy><code>hpc-inspect climate.zarr --plot temperature \
   --plot-dims lat,lon --slice time=0 --output slice.png
 
-zarr-dump stations.csv --plot longitude,latitude --output stations.png</code></pre>
+hpc-inspect stations.csv --plot longitude,latitude --output stations.png</code></pre>
           <p>Array plots use numeric coordinates and units when available, and cell indices otherwise. The Viridis color bar shows units when available. Non-finite values appear in black. Packed Zarr plots show stored values, so set limits in those units. Packed NetCDF plots use decoded values.</p>
 
           <h3>Export a range of slices</h3>
           <p>A range includes the start and excludes the end. With <code>time=0:12</code>, the command writes <code>frame_0.png</code> through <code>frame_11.png</code>. For multiple ranges, the CLI exports every combination and appends the indices in the order the ranges were supplied.</p>
-          <pre data-copy><code>zarr-dump climate.zarr --plot temperature --plot-dims lat,lon \
+          <pre data-copy><code>hpc-inspect climate.zarr --plot temperature --plot-dims lat,lon \
   --slice time=0:12 --vmin 275 --vmax 305 --output frame.png</code></pre>
           <p>Supply both <code>--vmin</code> and <code>--vmax</code> to use identical limits for every PNG. Each omitted limit is chosen from that slice. Values outside the limits use the nearest endpoint color.</p>
 
           <h3>Make an animated GIF</h3>
           <p>Use a <code>.gif</code> output path with a Zarr or NetCDF slice range to write one looping animation. Set <code>--fps</code> to control playback speed. The default is 10 frames per second, and the GIF stores delays in hundredths of a second.</p>
-          <pre data-copy><code>zarr-dump climate.zarr --plot temperature --plot-dims lat,lon \
+          <pre data-copy><code>hpc-inspect climate.zarr --plot temperature --plot-dims lat,lon \
   --slice time=0:12 --fps 5 --vmin 275 --vmax 305 --output animation.gif</code></pre>
           <p>GIF frames always share a color scale. The exporter calculates any omitted limit from finite values across all selected slices.</p>
           <p><a class="example-link" href="assets/temperature.gif">Open the 12-frame example GIF <span aria-hidden="true">↗</span></a></p>
@@ -143,9 +142,9 @@ zarr-dump stations.csv --plot longitude,latitude --output stations.png</code></p
 
         <section id="reference">
           <h2>CLI reference</h2>
-          <pre data-copy><code>zarr-dump [OPTIONS] PATH
-zarr-dump cf-check PATH
-zarr-dump --help</code></pre>
+          <pre data-copy><code>hpc-inspect [OPTIONS] PATH
+hpc-inspect cf-check PATH
+hpc-inspect --help</code></pre>
           <dl class="options">
             <dt><code>-c</code>, <code>--coordinate-data</code></dt><dd>Print 1D coordinate values from Zarr or NetCDF. Use separately from <code>--plot</code>.</dd>
             <dt><code>--format FORMAT</code></dt><dd>Choose a file reader explicitly. Accepts <code>netcdf</code>, <code>parquet</code>, <code>csv</code>, or <code>tsv</code>.</dd>
@@ -166,11 +165,11 @@ zarr-dump --help</code></pre>
 
   <footer class="site-footer">
     <div class="shell footer-inner">
-      <a class="brand" href="#top"><span class="prompt" aria-hidden="true">&gt;_</span> zarr-dump</a>
+      <a class="brand" href="#top"><span class="prompt" aria-hidden="true">&gt;_</span> hpc-inspect</a>
       <nav aria-label="Project links">
-        <a href="https://github.com/greensh16/zarr-dump">Source</a>
-        <a href="https://github.com/greensh16/zarr-dump/issues">Issues</a>
-        <a href="https://github.com/greensh16/zarr-dump/blob/main/LICENSE">MIT License</a>
+        <a href="https://github.com/greensh16/hpc-inspect">Source</a>
+        <a href="https://github.com/greensh16/hpc-inspect/issues">Issues</a>
+        <a href="https://github.com/greensh16/hpc-inspect/blob/main/LICENSE">MIT License</a>
       </nav>
     </div>
   </footer>
