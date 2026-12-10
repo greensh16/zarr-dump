@@ -57,12 +57,15 @@
       <div class="article">
         <section id="getting-started">
           <h2>Getting started</h2>
-          <p class="notice"><strong>Development documentation.</strong> The current public source supports Zarr inspection, CF checks, and interactive slice plots. NetCDF, table plotting, and PNG and GIF export require a development build that includes those features. Run <code>zarr-dump --help</code> to check your build.</p>
-          <h3>Install from source</h3>
-          <p>Building the development version requires Rust 1.88 or newer. From a checkout of the version you want to install, run the following commands.</p>
-          <pre data-copy><code>cargo install --path . --locked
+          <p class="notice"><strong>New in v2.1.0.</strong> NetCDF, Parquet, CSV, and TSV support, headless PNG export, and animated GIFs are available in the <a href="https://github.com/greensh16/zarr-dump/releases/tag/v2.1.0">v2.1.0 release</a>.</p>
+          <h3>Download a binary</h3>
+          <p>Choose the Linux x86-64 or macOS Apple Silicon archive from the release assets. Extract it, then run the command below in the extracted directory. Add the binary to your <code>PATH</code> to use it from anywhere.</p>
+          <pre data-copy><code>./zarr-dump --version</code></pre>
+          <h3>Install with Cargo</h3>
+          <p>Building from source requires Rust 1.88 or newer. Install directly from the release tag.</p>
+          <pre data-copy><code>cargo install --git https://github.com/greensh16/zarr-dump.git \
+  --tag v2.1.0 --locked
 zarr-dump --help</code></pre>
-          <p>Find the public source and releases on <a href="https://github.com/greensh16/zarr-dump/releases">GitHub</a>. Use <code>cargo build --release --locked</code> from your checkout if you want to run the binary from <code>target/release</code>.</p>
           <h3>Inspect a store</h3>
           <pre data-copy><code>zarr-dump climate.zarr
 zarr-dump climate.zarr -c
@@ -72,7 +75,7 @@ zarr-dump cf-check climate.zarr</code></pre>
         <section id="formats">
           <h2>Supported formats</h2>
           <div class="table-wrap">
-            <table aria-label="Features available for each input format in development builds">
+            <table aria-label="Features available for each input format">
               <thead><tr><th scope="col">Input</th><th scope="col">Inspection</th><th scope="col">Plots and exports</th></tr></thead>
               <tbody>
                 <tr><th scope="row">Zarr v2 / v3</th><td>Dimensions, variables, attributes, coordinates, CF checks</td><td>2D slices, PNG, animated GIF</td></tr>
