@@ -36,9 +36,12 @@ enum Command {
 }
 
 #[derive(Parser)]
-#[command(name = "zarr-dump")]
+#[command(name = env!("CARGO_BIN_NAME"))]
 #[command(version)]
-#[command(about = "Inspect Zarr stores, NetCDF, Parquet, CSV, and TSV files")]
+#[command(
+    about = "Inspect and plot scientific datasets from the terminal.",
+    long_about = "Inspect and plot scientific datasets from the terminal.\n\nSupports Zarr, NetCDF, Parquet, CSV, and TSV."
+)]
 #[command(arg_required_else_help = true)]
 #[command(subcommand_precedence_over_arg = true)]
 struct Args {

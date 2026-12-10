@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tempfile::TempDir;
 
 fn command() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+    Command::new(env!("CARGO_BIN_EXE_hpc-inspect"))
 }
 
 fn stdout(output: Output) -> String {
@@ -26,6 +26,28 @@ fn stdout(output: Output) -> String {
 fn stderr(output: Output) -> String {
     assert!(!output.status.success());
     String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn legacy_command_preserves_its_version_output_and_accepts_the_same_arguments() {
+    let binaries = [
+        (env!("CARGO_BIN_EXE_hpc-inspect"), "hpc-inspect"),
+        (env!("CARGO_BIN_EXE_zarr-dump"), "zarr-dump"),
+    ];
+    for (binary, name) in binaries {
+        let version = stdout(Command::new(binary).arg("--version").output().unwrap());
+        assert_eq!(
+            version.trim(),
+            format!("{name} {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    let temp = TempDir::new().unwrap();
+    let input = temp.path().join("observations.nc");
+    fs::write(&input, include_bytes!("fixtures/classic.nc")).unwrap();
+    let [primary, legacy] = binaries
+        .map(|(binary, _)| stdout(Command::new(binary).arg(&input).arg("-c").output().unwrap()));
+    assert_eq!(primary, legacy);
 }
 
 #[test]
@@ -89,7 +111,7 @@ fn create_parquet(path: &Path) {
     )
     .unwrap();
     let props = WriterProperties::builder()
-        .set_created_by("zarr-dump test".into())
+        .set_created_by("hpc-inspect test".into())
         .set_key_value_metadata(Some(vec![KeyValue::new(
             "dataset".into(),
             Some("stations".into()),

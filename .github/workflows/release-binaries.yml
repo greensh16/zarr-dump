@@ -35,24 +35,25 @@ jobs:
           sudo apt-get install -y libwayland-dev libx11-dev libxcursor-dev libxkbcommon-dev
       - name: Run release-mode tests
         run: cargo +stable test --locked --release --all-targets
-      - name: Package the release binary
+      - name: Package the release binaries
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
           EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
           test "$(uname -m)" = "$EXPECTED_ARCH"
-          cargo +stable build --locked --release --bin zarr-dump
-          version=$(target/release/zarr-dump --version)
-          version=${version#zarr-dump }
+          cargo +stable build --locked --release --bins
+          version=$(target/release/hpc-inspect --version)
+          version=${version#hpc-inspect }
+          test "$(target/release/zarr-dump --version)" = "zarr-dump $version"
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
             printf '::error::Tag %s does not match the binary version v%s\n' "$GITHUB_REF_NAME" "$version"
             exit 1
           fi
           mkdir -p dist
-          tar -czf "dist/zarr-dump-v${version}-${PLATFORM}.tar.gz" -C target/release zarr-dump
+          tar -czf "dist/hpc-inspect-v${version}-${PLATFORM}.tar.gz" -C target/release hpc-inspect zarr-dump
       - uses: actions/upload-artifact@v7
         with:
-          name: zarr-dump-${{ matrix.platform }}
+          name: hpc-inspect-${{ matrix.platform }}
           path: dist/*.tar.gz
           if-no-files-found: error

@@ -1,30 +1,34 @@
-# zarr-dump
+# hpc-inspect
 
-Inspect local Zarr v2/v3, NetCDF, Parquet, CSV, and TSV data from the command line. Dump metadata and coordinates, check CF conventions, and export array slices or table plots.
+**Inspect and plot scientific datasets from the terminal.**
 
-[Documentation](https://www.sgreen.au/zarr-dump/) · [Downloads](https://github.com/greensh16/zarr-dump/releases/latest) · [Changelog](CHANGELOG.md)
+Read metadata and coordinates from local Zarr v2/v3, NetCDF, Parquet, CSV, and TSV data. Check CF conventions and export array slices or table plots.
+
+[Documentation](https://www.sgreen.au/hpc-inspect/) · [Downloads](https://github.com/greensh16/hpc-inspect/releases/latest) · [Changelog](CHANGELOG.md)
 
 ## Install
 
-Download a Linux x86-64 or macOS Apple Silicon binary from [GitHub Releases](https://github.com/greensh16/zarr-dump/releases/latest). To install from source with Rust 1.88 or newer, run these commands.
+Download a Linux x86-64 or macOS Apple Silicon binary from [GitHub Releases](https://github.com/greensh16/hpc-inspect/releases/latest). The v2.1.0 binaries use the `zarr-dump` command and accept the same arguments shown below. To install from source with Rust 1.88 or newer, run these commands.
 
 ```bash
-git clone https://github.com/greensh16/zarr-dump.git
-cd zarr-dump
+git clone https://github.com/greensh16/hpc-inspect.git
+cd hpc-inspect
 cargo install --path . --locked
 ```
+
+Source installs and new release archives include both `hpc-inspect` and `zarr-dump`. Existing scripts can keep using `zarr-dump`.
 
 ## Quick start
 
 ```bash
-zarr-dump observations.nc -c
-zarr-dump cf-check climate.zarr
-zarr-dump stations.csv --plot longitude,latitude --output stations.png
-zarr-dump climate.zarr --plot temperature --plot-dims lat,lon \
+hpc-inspect observations.nc -c
+hpc-inspect cf-check climate.zarr
+hpc-inspect stations.csv --plot longitude,latitude --output stations.png
+hpc-inspect climate.zarr --plot temperature --plot-dims lat,lon \
   --slice time=0:12 --fps 5 --output animation.gif
 ```
 
-See the [CLI reference](https://www.sgreen.au/zarr-dump/#reference) for the full set of options.
+See the [CLI reference](https://www.sgreen.au/hpc-inspect/#reference) for the full set of options.
 
 ## Development
 
