@@ -1,6 +1,5 @@
 use crate::metadata::{AttributeValue, Variable, ZarrMetadata};
-use crate::store::ZarrStore;
-use anyhow::Result;
+use crate::{ArrayFormat, ReadSubset};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,14 +86,30 @@ impl CfReport {
     }
 }
 
-pub async fn cf_check(store: &ZarrStore, metadata: &ZarrMetadata) -> Result<CfReport> {
+impl ArrayFormat {
+    fn missing_values(self, variable: &Variable) -> Vec<f64> {
+        match self {
+            Self::Zarr => collect_missing_values_f64(variable, true),
+            // NetCDF hyperslab reads mask missing values before unpacking.
+            Self::Netcdf => Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn cf_check(
+    metadata: &ZarrMetadata,
+    format: ArrayFormat,
+    read_subset: &ReadSubset<'_>,
+) -> CfReport {
     let mut report = CfReport::default();
 
     check_global_conventions(metadata, &mut report);
-    check_dimension_names(metadata, &mut report);
+    if matches!(format, ArrayFormat::Zarr) {
+        check_dimension_names(metadata, &mut report);
+    }
 
     let coord_vars = find_coordinate_variables(metadata);
-    check_coordinate_variables(store, metadata, &coord_vars, &mut report).await?;
+    check_coordinate_variables(read_subset, format, metadata, &coord_vars, &mut report);
     check_dimensions_have_coordinates(metadata, &coord_vars, &mut report);
 
     check_grid_mappings(metadata, &mut report);
@@ -105,9 +120,9 @@ pub async fn cf_check(store: &ZarrStore, metadata: &ZarrMetadata) -> Result<CfRe
     check_cell_methods_attribute(metadata, &mut report);
     check_parametric_vertical_coordinates(metadata, &mut report);
 
-    check_lat_lon_variables(store, metadata, &mut report);
+    check_lat_lon_variables(read_subset, format, metadata, &mut report);
 
-    Ok(report)
+    report
 }
 
 pub fn cf_summary(metadata: &ZarrMetadata) -> CfSummary {
@@ -165,16 +180,12 @@ pub fn cf_summary(metadata: &ZarrMetadata) -> CfSummary {
         suggested_slice_dims.push(t);
     }
 
-    if let Some(c) = &vertical_axis {
-        if let Some(d) = c.dims.first() {
-            if !suggested_slice_dims.iter().any(|x| x == d) {
-                suggested_slice_dims.push(d.clone());
-            }
-        }
-    } else if let Some(z) = find_dimension_name(metadata, &["lev", "level", "plev", "depth", "z"]) {
-        if !suggested_slice_dims.iter().any(|d| d == &z) {
-            suggested_slice_dims.push(z);
-        }
+    let vertical_dim = match &vertical_axis {
+        Some(candidate) => candidate.dims.first().cloned(),
+        None => find_dimension_name(metadata, &["lev", "level", "plev", "depth", "z"]),
+    };
+    if let Some(dim) = vertical_dim.filter(|dim| !suggested_slice_dims.contains(dim)) {
+        suggested_slice_dims.push(dim);
     }
 
     // If plot dims are known, don't repeat them as slice dims.
@@ -680,15 +691,22 @@ fn check_one_dimension_name_attr(
     for item in items {
         match item {
             AttributeValue::String(s) => names.push(s.as_str()),
+            AttributeValue::Null if attr_name == "dimension_names" => {}
             _ => any_non_string = true,
         }
     }
 
     if any_non_string {
+        let expected = if attr_name == "dimension_names" {
+            "strings or nulls"
+        } else {
+            "strings"
+        };
         report.warn(format!(
-            "Variable '{}' {} contains non-string entries; expected an array of strings.",
+            "Variable '{}' {} contains invalid entries; expected an array of {}.",
             display_var_path(path, var),
-            attr_name
+            attr_name,
+            expected
         ));
     }
 
@@ -713,24 +731,21 @@ fn check_one_dimension_name_attr(
     }
 }
 
-fn find_coordinate_variables(metadata: &ZarrMetadata) -> Vec<(&String, &Variable)> {
+pub(crate) fn find_coordinate_variables(metadata: &ZarrMetadata) -> Vec<(&String, &Variable)> {
     metadata
         .variables
         .iter()
-        .filter(|(_path, var)| var.dimensions.len() == 1)
-        .filter(|(_path, var)| {
-            let dim = &var.dimensions[0].name;
-            var.name == *dim
-        })
+        .filter(|(_, var)| matches!(var.dimensions.as_slice(), [dim] if var.name == dim.name))
         .collect()
 }
 
-async fn check_coordinate_variables(
-    store: &ZarrStore,
+fn check_coordinate_variables(
+    read_subset: &ReadSubset<'_>,
+    format: ArrayFormat,
     metadata: &ZarrMetadata,
     coord_vars: &[(&String, &Variable)],
     report: &mut CfReport,
-) -> Result<()> {
+) {
     for (path, var) in coord_vars {
         let dim = &var.dimensions[0].name;
         let len = var.shape.first().copied().unwrap_or(0);
@@ -776,13 +791,11 @@ async fn check_coordinate_variables(
 
         // CF-ish time coordinate checks.
         if is_time {
-            if let Some(units) = units {
-                if !cf_time_units_looks_ok(units) {
-                    report.warn(format!(
-                        "Time coordinate variable '{}' has units='{}' (expected e.g. 'days since 1850-01-01').",
-                        coord_label, units
-                    ));
-                }
+            if let Some(units) = units.filter(|units| !cf_time_units_looks_ok(units)) {
+                report.warn(format!(
+                    "Time coordinate variable '{}' has units='{}' (expected e.g. 'days since 1850-01-01').",
+                    coord_label, units
+                ));
             }
 
             match var.attributes.get("calendar") {
@@ -843,9 +856,9 @@ async fn check_coordinate_variables(
             let sample = len.min(10_000);
             let range = 0..sample;
 
-            let missing_values = collect_missing_values_f64(var);
+            let missing_values = format.missing_values(var);
 
-            match store.read_array_subset_f64(var, std::slice::from_ref(&range)) {
+            match read_subset(var, std::slice::from_ref(&range)) {
                 Ok(data) => {
                     let direction = monotonic_direction(&data, &missing_values);
 
@@ -897,21 +910,22 @@ async fn check_coordinate_variables(
                         }
                     }
 
-                    if is_lat || is_lon {
-                        if let Some((min, max)) = sample_min_max(&data, &missing_values) {
-                            if is_lat && (min < -90.0 - 1e-6 || max > 90.0 + 1e-6) {
-                                report.warn(format!(
-                                    "Latitude coordinate '{}' sample range [{:.6}, {:.6}] looks out of bounds for degrees_north.",
-                                    dim, min, max
-                                ));
-                            }
+                    if let Some((min, max)) = (is_lat || is_lon)
+                        .then(|| sample_min_max(&data, &missing_values))
+                        .flatten()
+                    {
+                        if is_lat && (min < -90.0 - 1e-6 || max > 90.0 + 1e-6) {
+                            report.warn(format!(
+                                "Latitude coordinate '{}' sample range [{:.6}, {:.6}] looks out of bounds for degrees_north.",
+                                dim, min, max
+                            ));
+                        }
 
-                            if is_lon && (min < -360.0 - 1e-6 || max > 360.0 + 1e-6) {
-                                report.warn(format!(
-                                    "Longitude coordinate '{}' sample range [{:.6}, {:.6}] looks out of bounds for degrees_east.",
-                                    dim, min, max
-                                ));
-                            }
+                        if is_lon && (min < -360.0 - 1e-6 || max > 360.0 + 1e-6) {
+                            report.warn(format!(
+                                "Longitude coordinate '{}' sample range [{:.6}, {:.6}] looks out of bounds for degrees_east.",
+                                dim, min, max
+                            ));
                         }
                     }
                 }
@@ -937,8 +951,6 @@ async fn check_coordinate_variables(
     if coord_vars.is_empty() && !metadata.dimensions.is_empty() {
         report.warn("No coordinate variables detected (1D vars named like their dimension). Many CF datasets include them for axes like time/lat/lon." );
     }
-
-    Ok(())
 }
 
 fn check_dimensions_have_coordinates(
@@ -1356,7 +1368,12 @@ fn check_parametric_vertical_coordinates(metadata: &ZarrMetadata, report: &mut C
     }
 }
 
-fn check_lat_lon_variables(store: &ZarrStore, metadata: &ZarrMetadata, report: &mut CfReport) {
+fn check_lat_lon_variables(
+    read_subset: &ReadSubset<'_>,
+    format: ArrayFormat,
+    metadata: &ZarrMetadata,
+    report: &mut CfReport,
+) {
     let coord_vars = find_coordinate_variables(metadata);
     let coord_paths: HashSet<&str> = coord_vars.iter().map(|(p, _)| p.as_str()).collect();
 
@@ -1398,13 +1415,13 @@ fn check_lat_lon_variables(store: &ZarrStore, metadata: &ZarrMetadata, report: &
             continue;
         }
 
-        let missing_values = collect_missing_values_f64(var);
+        let missing_values = format.missing_values(var);
         let ranges = sample_ranges_for_lat_lon(var);
         if ranges.is_empty() {
             continue;
         }
 
-        match store.read_array_subset_f64(var, &ranges) {
+        match read_subset(var, &ranges) {
             Ok(data) => {
                 if let Some((min, max)) = sample_min_max(&data, &missing_values) {
                     if is_lat && (min < -90.0 - 1e-6 || max > 90.0 + 1e-6) {
@@ -1609,10 +1626,11 @@ fn extract_cell_methods_axes(cell_methods: &str) -> HashSet<String> {
             continue;
         }
 
-        if let Some((axis, rest)) = clean.split_once(':') {
-            if !axis.is_empty() && !rest.is_empty() {
-                out.insert(axis.to_string());
-            }
+        if let Some((axis, _)) = clean
+            .split_once(':')
+            .filter(|(axis, rest)| !axis.is_empty() && !rest.is_empty())
+        {
+            out.insert(axis.to_string());
         }
     }
 
@@ -1651,28 +1669,42 @@ fn is_known_cf_calendar(calendar: &str) -> bool {
     )
 }
 
-fn resolve_related_var<'a>(
+pub(crate) fn resolve_related_var<'a>(
     metadata: &'a ZarrMetadata,
     source_path: &str,
     name: &str,
 ) -> Option<(&'a String, &'a Variable)> {
-    // Try absolute-ish lookup first.
-    if let Some(v) = metadata.variables.get_key_value(name) {
-        return Some(v);
-    }
+    let mut group = source_path
+        .rsplit_once('/')
+        .map_or("", |(parent, _)| parent);
 
-    // Try relative to group.
-    if let Some((parent, _)) = source_path.rsplit_once('/') {
-        let candidate = format!("{}/{}", parent, name);
-        if let Some(v) = metadata.variables.get_key_value(&candidate) {
-            return Some(v);
+    if name.contains('/') {
+        let mut parts: Vec<&str> = Vec::new();
+        if !name.starts_with('/') && !group.is_empty() {
+            parts.extend(group.split('/'));
         }
+        for part in name.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                _ => parts.push(part),
+            }
+        }
+        return metadata.variables.get_key_value(&parts.join("/"));
     }
 
-    None
+    while !group.is_empty() {
+        if let Some(variable) = metadata.variables.get_key_value(&format!("{group}/{name}")) {
+            return Some(variable);
+        }
+        group = group.rsplit_once('/').map_or("", |(parent, _)| parent);
+    }
+    metadata.variables.get_key_value(name)
 }
 
-fn attr_string<'a>(var: &'a Variable, key: &str) -> Option<&'a str> {
+pub(crate) fn attr_string<'a>(var: &'a Variable, key: &str) -> Option<&'a str> {
     match var.attributes.get(key) {
         Some(AttributeValue::String(s)) => Some(s.as_str()),
         _ => None,
@@ -1844,41 +1876,19 @@ fn monotonic_direction(values: &[f64], missing_values: &[f64]) -> Option<&'stati
         return None;
     }
 
-    let mut nondecreasing = true;
-    let mut nonincreasing = true;
-    let mut any_change = false;
-
-    for w in filtered.windows(2) {
-        let a = w[0];
-        let b = w[1];
-        if b < a {
-            nondecreasing = false;
-        }
-        if b > a {
-            nonincreasing = false;
-        }
-        if (b - a) != 0.0 {
-            any_change = true;
-        }
-        if !nondecreasing && !nonincreasing {
-            return None;
-        }
-    }
-
-    if !any_change {
-        return Some("constant");
-    }
-
-    if nondecreasing {
+    let pairs = filtered.windows(2);
+    if pairs.clone().all(|pair| pair[0] < pair[1]) {
         Some("increasing")
-    } else if nonincreasing {
+    } else if pairs.clone().all(|pair| pair[0] > pair[1]) {
         Some("decreasing")
+    } else if pairs.clone().all(|pair| pair[0] == pair[1]) {
+        Some("constant")
     } else {
         None
     }
 }
 
-fn collect_missing_values_f64(var: &Variable) -> Vec<f64> {
+pub(crate) fn collect_missing_values_f64(var: &Variable, include_storage_fill: bool) -> Vec<f64> {
     let mut out: Vec<f64> = Vec::new();
 
     if let Some(v) = var.attributes.get("_FillValue") {
@@ -1889,10 +1899,16 @@ fn collect_missing_values_f64(var: &Variable) -> Vec<f64> {
         push_missing_values_attr(&mut out, v);
     }
 
-    if let Some(v) = &var.fill_value {
+    if include_storage_fill && let Some(v) = &var.fill_value {
         push_missing_values_attr(&mut out, v);
     }
 
+    if matches!(var.dtype.as_str(), "<f4" | ">f4") {
+        // Decoded float32 samples are widened to f64 after rounding to float32.
+        for value in &mut out {
+            *value = f64::from(*value as f32);
+        }
+    }
     out.sort_by(|a, b| a.total_cmp(b));
     out.dedup();
     out
@@ -1965,6 +1981,8 @@ mod tests {
         );
         assert_eq!(monotonic_direction(&[1.0, 1.0, 1.0], &[]), Some("constant"));
         assert_eq!(monotonic_direction(&[0.0, 1.0, 0.5], &[]), None);
+        assert_eq!(monotonic_direction(&[0.0, 0.0, 1.0], &[]), None);
+        assert_eq!(monotonic_direction(&[1.0, 0.0, 0.0], &[]), None);
 
         // Non-finite values are ignored
         assert_eq!(
@@ -2251,15 +2269,27 @@ mod tests {
     fn test_resolve_related_var_root_and_group() {
         let mut md = ZarrMetadata::new();
 
-        let v_root = make_var("time", vec![10]);
-        md.variables.insert("time".to_string(), v_root);
+        for path in ["time", "lat", "grp/lat", "grp/sibling/depth"] {
+            let mut variable = make_var(path.rsplit('/').next().unwrap(), vec![10]);
+            variable.path = path.to_owned();
+            md.variables.insert(path.to_owned(), variable);
+        }
 
-        let mut v_group = make_var("lat", vec![10]);
-        v_group.path = "grp/lat".to_string();
-        md.variables.insert("grp/lat".to_string(), v_group);
-
-        assert!(resolve_related_var(&md, "temp", "time").is_some());
-        assert!(resolve_related_var(&md, "grp/temp", "lat").is_some());
+        for (source, reference, expected) in [
+            ("temp", "time", "time"),
+            ("grp/temp", "lat", "grp/lat"),
+            ("grp/temp", "sibling/depth", "grp/sibling/depth"),
+            ("grp/child/temp", "lat", "grp/lat"),
+            ("grp/child/temp", "time", "time"),
+            ("grp/child/temp", "../lat", "grp/lat"),
+            ("grp/child/temp", "../sibling/./depth", "grp/sibling/depth"),
+            ("grp/child/temp", "/lat", "lat"),
+            ("grp/child/temp", "/grp/lat", "grp/lat"),
+        ] {
+            let (path, _) = resolve_related_var(&md, source, reference).unwrap();
+            assert_eq!(path, expected);
+        }
         assert!(resolve_related_var(&md, "grp/temp", "missing").is_none());
+        assert!(resolve_related_var(&md, "grp/temp", "../../lat").is_none());
     }
 }

@@ -1,12 +1,13 @@
 [package]
 name = "zarr-dump"
-version = "1.0.0"
+version = "2.1.0"
 edition = "2024"
+rust-version = "1.88"
 authors = ["Sam Green"]
-description = "A command-line tool for inspecting and summarizing Zarr store metadata in NetCDF-style format"
+description = "A command-line tool for inspecting Zarr, NetCDF, Parquet, and delimited text metadata"
 license = "MIT"
-repository = "https://github.com/green/zarr-dump"
-homepage = "https://github.com/green/zarr-dump"
+repository = "https://github.com/greensh16/zarr-dump"
+homepage = "https://www.sgreen.au/zarr-dump/"
 readme = "README.md"
 keywords = ["zarr", "netcdf", "metadata", "cli", "data"]
 categories = ["command-line-utilities", "science", "filesystem"]
@@ -25,6 +26,11 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+csv = "1.4"
+fastrand = "2"
+netcdf-core = "0.13"
+netcdf-reader = { version = "0.13", default-features = false, features = ["netcdf4"] }
+parquet = { version = "60", default-features = false, features = ["brotli", "flate2-zlib-rs", "lz4", "snap", "zstd"] }
 zarrs = "0.16"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -32,11 +38,11 @@ thiserror = "1.0"
 anyhow = "1.0"
 colored = "2.0"
 tokio = { version = "1", features = ["full"] }
-byteorder = "1.5"
 
 # Visualization (enabled by default)
 minifb = "0.27"
 colorous = "1.0"
-
-[dev-dependencies]
+gif = { version = "0.13", default-features = false, features = ["std"] }
+plotters = { version = "0.3.7", default-features = false, features = ["ab_glyph", "bitmap_backend"] }
+png = "0.18"
 tempfile = "3.0"

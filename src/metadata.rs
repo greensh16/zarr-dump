@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Represents a dimension in a Zarr array
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,119 +103,93 @@ impl ZarrMetadata {
 
     /// Infer dimensions and detect unlimited dimensions from all variables
     pub fn infer_dimensions(&mut self) {
-        let mut dimension_map: HashMap<String, Vec<(String, u64)>> = HashMap::new();
+        let mut variables: Vec<_> = self.variables.iter_mut().collect();
+        variables.sort_by_key(|(path, _)| *path);
 
-        // Collect dimension information from all variables
-        for (var_path, variable) in &self.variables {
-            let dim_names = self.extract_dimension_names(variable);
+        // Reserve explicit names before assigning globally distinct names to unnamed axes.
+        let mut used_names: HashSet<String> = variables
+            .iter()
+            .flat_map(|(_, variable)| Self::explicit_dimension_names(variable).flatten())
+            .map(str::to_owned)
+            .collect();
+        let mut next_suffix = HashMap::new();
+        let mut dimensions = HashMap::new();
 
-            for (i, &size) in variable.shape.iter().enumerate() {
-                let dim_name = dim_names
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| format!("dim_{}", i));
-
-                dimension_map
-                    .entry(dim_name.clone())
-                    .or_default()
-                    .push((var_path.clone(), size));
-            }
-        }
-
-        // Build DimensionInfo for each dimension
-        for (dim_name, appearances) in dimension_map {
-            let max_length = appearances.iter().map(|(_, size)| *size).max().unwrap_or(0);
-
-            // Check if dimension is unlimited:
-            // 1. Appears in multiple variables with different sizes
-            // 2. OR any appearance has size 0 (future-proofing for zarr v3)
-            let mut unique_sizes: std::collections::HashSet<u64> = std::collections::HashSet::new();
-            let mut has_zero_size = false;
-
-            for (_, size) in &appearances {
-                unique_sizes.insert(*size);
-                if *size == 0 {
-                    has_zero_size = true;
-                }
-            }
-
-            let is_unlimited = has_zero_size || (appearances.len() > 1 && unique_sizes.len() > 1);
-
-            let dim_info = DimensionInfo {
-                name: dim_name.clone(),
-                max_length,
-                is_unlimited,
-                appearances,
-            };
-
-            self.dimensions.insert(dim_name, dim_info);
-        }
-
-        // Update dimension information in variables
-        let variable_paths: Vec<String> = self.variables.keys().cloned().collect();
-        for path in variable_paths {
-            let dim_names = {
-                let variable = &self.variables[&path];
-                self.extract_dimension_names(variable)
-            };
-
-            let variable = self.variables.get_mut(&path).unwrap();
+        for (path, variable) in &mut variables {
             variable.dimensions = variable
                 .shape
                 .iter()
+                .zip(Self::explicit_dimension_names(variable))
                 .enumerate()
-                .map(|(i, &size)| {
-                    let dim_name = dim_names
-                        .get(i)
-                        .cloned()
-                        .unwrap_or_else(|| format!("dim_{}", i));
+                .map(|(axis, (&size, name))| {
+                    let name = name.map(str::to_owned).unwrap_or_else(|| {
+                        let suffix = next_suffix.entry(axis).or_insert(1);
+                        loop {
+                            let name = if *suffix == 1 {
+                                format!("dim_{axis}")
+                            } else {
+                                format!("dim_{axis}_{suffix}")
+                            };
+                            *suffix += 1;
+                            if used_names.insert(name.clone()) {
+                                break name;
+                            }
+                        }
+                    });
 
-                    let is_unlimited = self
-                        .dimensions
-                        .get(&dim_name)
-                        .map(|info| info.is_unlimited)
-                        .unwrap_or(false);
+                    let info = dimensions
+                        .entry(name.clone())
+                        .or_insert_with(|| DimensionInfo {
+                            name: name.clone(),
+                            max_length: size,
+                            is_unlimited: false,
+                            appearances: Vec::new(),
+                        });
+                    info.is_unlimited |= size == 0 || size != info.max_length;
+                    info.max_length = info.max_length.max(size);
+                    info.appearances.push(((*path).clone(), size));
 
                     Dimension {
-                        name: dim_name,
+                        name,
                         size,
-                        is_unlimited,
+                        is_unlimited: false,
                     }
                 })
                 .collect();
         }
-    }
 
-    /// Extract dimension names from _ARRAY_DIMENSIONS attribute, dimension_names, or generate defaults
-    pub fn extract_dimension_names(&self, variable: &Variable) -> Vec<String> {
-        // First check for v3 dimension_names in attributes (as an array of strings)
-        if let Some(AttributeValue::Array(dims)) = variable.attributes.get("dimension_names") {
-            let names: Vec<String> = dims
-                .iter()
-                .filter_map(|val| match val {
-                    AttributeValue::String(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect();
-            if !names.is_empty() {
-                return names;
+        for (_, variable) in variables {
+            for dim in &mut variable.dimensions {
+                dim.is_unlimited = dimensions[&dim.name].is_unlimited;
             }
         }
+        self.dimensions = dimensions;
+    }
 
-        // Then look for v2 _ARRAY_DIMENSIONS in variable attributes
-        if let Some(AttributeValue::Array(dims)) = variable.attributes.get("_ARRAY_DIMENSIONS") {
-            dims.iter()
-                .filter_map(|val| match val {
-                    AttributeValue::String(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            // Generate default dimension names
-            (0..variable.shape.len())
-                .map(|i| format!("dim_{}", i))
-                .collect()
-        }
+    /// Extract axis names, with local defaults for unnamed axes.
+    pub fn extract_dimension_names(&self, variable: &Variable) -> Vec<String> {
+        Self::explicit_dimension_names(variable)
+            .enumerate()
+            .map(|(axis, name)| {
+                name.map(str::to_owned)
+                    .unwrap_or_else(|| format!("dim_{axis}"))
+            })
+            .collect()
+    }
+
+    fn explicit_dimension_names(variable: &Variable) -> impl Iterator<Item = Option<&str>> {
+        let names = ["dimension_names", "_ARRAY_DIMENSIONS"]
+            .iter()
+            .find_map(|&key| match variable.attributes.get(key) {
+                Some(AttributeValue::Array(names)) if !names.is_empty() => Some(names.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_default();
+
+        (0..variable.shape.len()).map(move |axis| match names.get(axis) {
+            Some(AttributeValue::String(name)) if !name.is_empty() => Some(name.as_str()),
+            _ => None,
+        })
     }
 }
 
@@ -248,23 +222,24 @@ pub struct ConsolidatedMetadata {
     pub metadata: HashMap<String, serde_json::Value>,
 }
 
-/// Zarr v3 root metadata from zarr.json file
+/// A Zarr v3 metadata document, either standalone or in an inline consolidated map.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-pub struct ZarrV3Root {
-    pub zarr_format: u8,
-    pub node_type: String,
-    pub attributes: Option<HashMap<String, AttributeValue>>,
-    pub consolidated_metadata: Option<ZarrV3ConsolidatedMetadata>,
+#[serde(tag = "node_type", rename_all = "lowercase")]
+pub(crate) enum ZarrV3Node {
+    Group {
+        zarr_format: u8,
+        attributes: Option<HashMap<String, AttributeValue>>,
+        consolidated_metadata: Option<ZarrV3ConsolidatedMetadata>,
+    },
+    Array(Box<ZarrV3ArrayMetadata>),
 }
 
 /// Zarr v3 consolidated metadata
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-pub struct ZarrV3ConsolidatedMetadata {
+pub(crate) struct ZarrV3ConsolidatedMetadata {
     pub kind: String,
     pub must_understand: bool,
-    pub metadata: HashMap<String, ZarrV3ArrayMetadata>,
+    pub metadata: HashMap<String, ZarrV3Node>,
 }
 
 /// Zarr v3 array metadata from zarr.json file
@@ -272,7 +247,6 @@ pub struct ZarrV3ConsolidatedMetadata {
 #[allow(dead_code)]
 pub struct ZarrV3ArrayMetadata {
     pub zarr_format: u8,
-    pub node_type: String,
     pub shape: Vec<u64>,
     pub data_type: String,
     pub chunk_grid: ZarrV3ChunkGrid,
@@ -280,7 +254,7 @@ pub struct ZarrV3ArrayMetadata {
     pub fill_value: serde_json::Value,
     pub codecs: Vec<ZarrV3Codec>,
     pub attributes: Option<HashMap<String, AttributeValue>>,
-    pub dimension_names: Option<Vec<String>>,
+    pub dimension_names: Option<Vec<Option<String>>>,
     pub storage_transformers: Option<Vec<serde_json::Value>>,
 }
 
@@ -521,7 +495,7 @@ mod tests {
     fn test_attribute_value_serialization() {
         // Test different attribute value types
         let string_val = AttributeValue::String("test".to_string());
-        let number_val = AttributeValue::Number(3.14);
+        let number_val = AttributeValue::Number(3.25);
         let int_val = AttributeValue::Integer(42);
         let bool_val = AttributeValue::Boolean(true);
         let null_val = AttributeValue::Null;
@@ -546,7 +520,7 @@ mod tests {
         assert!(json_str.contains("test"));
 
         let json_str = serde_json::to_string(&number_val).unwrap();
-        assert!(json_str.contains("3.14"));
+        assert!(json_str.contains("3.25"));
 
         let json_str = serde_json::to_string(&int_val).unwrap();
         assert!(json_str.contains("42"));

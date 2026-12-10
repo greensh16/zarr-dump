@@ -1,0 +1,52 @@
+name: Release binaries
+
+on:
+  push:
+    branches: ['codex/release-*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+            arch: x86_64
+          - os: macos-15
+            platform: macos-arm64
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libx11-dev libxcursor-dev libxkbcommon-dev
+      - name: Run release-mode tests
+        run: cargo +stable test --locked --release --all-targets
+      - name: Package the release binary
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          cargo +stable build --locked --release --bin zarr-dump
+          version=$(target/release/zarr-dump --version)
+          target/release/zarr-dump --help
+          mkdir -p dist
+          tar -czf "dist/zarr-dump-v${version#zarr-dump }-${PLATFORM}.tar.gz" -C target/release zarr-dump
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zarr-dump-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error

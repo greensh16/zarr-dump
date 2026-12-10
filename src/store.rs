@@ -1,10 +1,13 @@
 use crate::metadata::*;
 use anyhow::{Context, Result};
-use byteorder::{LittleEndian, ReadBytesExt};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use zarrs::array::{Array, ArrayCreateError, ArrayMetadata, DataType};
+use zarrs::array_subset::ArraySubset;
+use zarrs::storage::store::FilesystemStore;
 
 pub struct ZarrStore {
     path: PathBuf,
@@ -92,11 +95,15 @@ impl ZarrStore {
             }
         }
 
-        // Load global attributes for root
-        self.load_global_attributes(&mut metadata).await?;
+        let has_root_group = self.path.join(".zgroup").is_file();
+        if has_root_group {
+            self.load_group_metadata(&mut metadata, "").await?;
+        } else {
+            self.load_global_attributes(&mut metadata).await?;
+        }
 
         // Validate that we found a valid Zarr store
-        if metadata.variables.is_empty() && metadata.groups.is_empty() {
+        if !has_root_group && metadata.variables.is_empty() && metadata.groups.is_empty() {
             return Err(anyhow::anyhow!(
                 "No Zarr arrays or groups found in '{}'. The directory must contain .zarray, .zgroup, or .zmetadata files to be a valid Zarr store.",
                 self.path.display()
@@ -528,14 +535,54 @@ impl ZarrStore {
 
     /// Read coordinate data for a variable using zarrs crate for full Zarr compliance
     pub async fn read_coordinate_data(&self, variable: &Variable) -> Result<Vec<f64>> {
-        // For simplicity, we'll only handle 1D coordinate variables
-        if variable.dimensions.len() != 1 {
-            return Err(anyhow::anyhow!(
-                "Only 1D coordinate variables are supported"
-            ));
-        }
+        let array = self.open_array(variable)?;
+        let &[length] = array.shape() else {
+            anyhow::bail!("Only 1D coordinate variables are supported");
+        };
+        let range = 0..length;
+        Self::read_subset_f64(&array, std::slice::from_ref(&range))
+    }
 
-        self.read_zarr_array_data(variable).await
+    fn open_array(&self, variable: &Variable) -> Result<Array<FilesystemStore>> {
+        let store = Arc::new(
+            FilesystemStore::new(&self.path).context("Failed to create zarrs FilesystemStore")?,
+        );
+        let array_path = format!("/{}", variable.path);
+        let array = match Array::open(Arc::clone(&store), &array_path) {
+            Err(ArrayCreateError::MissingMetadata) => {
+                // A v2 store may expose array metadata only through its consolidated map.
+                let consolidated_path = self.path.join(".zmetadata");
+                let data = match fs::read(&consolidated_path) {
+                    Ok(data) => data,
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        return Err(ArrayCreateError::MissingMetadata)
+                            .with_context(|| format!("Failed to open array '{array_path}'"));
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("Failed to read '{}'", consolidated_path.display())
+                        });
+                    }
+                };
+                let mut consolidated: ConsolidatedMetadata = serde_json::from_slice(&data)
+                    .with_context(|| {
+                        format!("Failed to parse '{}'", consolidated_path.display())
+                    })?;
+                let key = if variable.path.is_empty() {
+                    ".zarray".to_owned()
+                } else {
+                    format!("{}/.zarray", variable.path)
+                };
+                let raw = consolidated.metadata.remove(&key).with_context(|| {
+                    format!("Array '{array_path}' has no entry in consolidated metadata")
+                })?;
+                let metadata = serde_json::from_value(raw)
+                    .with_context(|| format!("Invalid consolidated metadata for '{array_path}'"))?;
+                Array::new_with_metadata(store, &array_path, ArrayMetadata::V2(metadata))
+            }
+            result => result,
+        };
+        array.with_context(|| format!("Failed to open array '{array_path}'"))
     }
 
     /// Read a subset of an array and return the values as `f64`.
@@ -547,31 +594,23 @@ impl ZarrStore {
         variable: &Variable,
         ranges: &[std::ops::Range<u64>],
     ) -> Result<Vec<f64>> {
-        use std::sync::Arc;
-        use zarrs::array::{Array, DataType};
-        use zarrs::array_subset::ArraySubset;
-        use zarrs::storage::store::FilesystemStore;
+        let array = self.open_array(variable)?;
+        Self::read_subset_f64(&array, ranges)
+    }
 
-        let store = FilesystemStore::new(&self.path)
-            .map_err(|e| anyhow::anyhow!("Failed to create zarrs FilesystemStore: {}", e))?;
-
-        let array_path = if variable.path.is_empty() {
-            "/".to_string()
-        } else {
-            format!("/{}", variable.path)
-        };
-
-        let array = Array::open(Arc::new(store), &array_path)
-            .map_err(|e| anyhow::anyhow!("Failed to open array '{}': {}", array_path, e))?;
-
+    fn read_subset_f64(
+        array: &Array<FilesystemStore>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<f64>> {
+        let array_path = array.path();
         let subset = ArraySubset::new_with_ranges(ranges);
         if subset.dimensionality() != array.shape().len() {
-            return Err(anyhow::anyhow!(
+            anyhow::bail!(
                 "Invalid subset dimensionality {} for array '{}' (expected {}).",
                 subset.dimensionality(),
-                variable.name,
+                array_path,
                 array.shape().len()
-            ));
+            );
         }
 
         let values = match array.data_type() {
@@ -642,7 +681,7 @@ impl ZarrStore {
                 .collect(),
             other => {
                 return Err(anyhow::anyhow!(
-                    "Unsupported data type '{}' for plotting. Supported: bool, int8/16/32/64, uint8/16/32/64, float32/64.",
+                    "Unsupported numeric data type '{}'. Supported: bool, int8/16/32/64, uint8/16/32/64, float32/64.",
                     other.name()
                 ));
             }
@@ -651,301 +690,139 @@ impl ZarrStore {
         Ok(values)
     }
 
-    /// Read array data using the zarrs crate with proper compression support
-    async fn read_zarr_array_data(&self, variable: &Variable) -> Result<Vec<f64>> {
-        // Try different zarrs API approaches
-        self.try_zarrs_api_v1(variable)
-            .await
-            .or_else(|_| self.try_zarrs_api_v2(variable))
-            .or_else(|_| self.fallback_to_manual_read(variable))
-    }
-
-    /// Try zarrs API approach 1: Using filesystem store
-    async fn try_zarrs_api_v1(&self, variable: &Variable) -> Result<Vec<f64>> {
-        use zarrs::array::Array;
-        use zarrs::array_subset::ArraySubset;
-        use zarrs::storage::store::FilesystemStore;
-
-        let store = FilesystemStore::new(&self.path)
-            .map_err(|e| anyhow::anyhow!("Failed to create zarrs FilesystemStore: {}", e))?;
-
-        let array_path = if variable.path.is_empty() {
-            "/".to_string()
-        } else {
-            format!("/{}", variable.path)
-        };
-
-        let array = Array::open(std::sync::Arc::new(store), &array_path)
-            .map_err(|e| anyhow::anyhow!("Failed to open array '{}': {}", array_path, e))?;
-
-        // Create array subset for the entire array
-        let shape = array.shape();
-        let array_subset = ArraySubset::new_with_shape(shape.to_vec());
-
-        // Read the entire array
-        let array_bytes = array
-            .retrieve_array_subset(&array_subset)
-            .map_err(|e| anyhow::anyhow!("Failed to read array data: {}", e))?;
-
-        // Convert ArrayBytes to Vec<f64>
-        let data = self.convert_array_bytes_to_f64(&array_bytes, &variable.dtype)?;
-
-        Ok(data)
-    }
-
-    /// Convert ArrayBytes to Vec<f64> based on dtype
-    fn convert_array_bytes_to_f64(
-        &self,
-        array_bytes: &zarrs::array::ArrayBytes,
-        dtype: &str,
-    ) -> Result<Vec<f64>> {
-        use byteorder::{LittleEndian, ReadBytesExt};
-
-        // Extract bytes from ArrayBytes enum
-        let bytes: &[u8] = match array_bytes {
-            zarrs::array::ArrayBytes::Variable(data, _offsets) => data.as_ref(),
-            zarrs::array::ArrayBytes::Fixed(data) => data.as_ref(),
-        };
-
-        let mut reader = std::io::Cursor::new(bytes);
-        let mut data = Vec::new();
-
-        match dtype {
-            "<f8" => {
-                // 64-bit little-endian float
-                while reader.position() < bytes.len() as u64 {
-                    match reader.read_f64::<LittleEndian>() {
-                        Ok(val) => data.push(val),
-                        Err(_) => break,
-                    }
-                }
-            }
-            "<f4" => {
-                // 32-bit little-endian float
-                while reader.position() < bytes.len() as u64 {
-                    match reader.read_f32::<LittleEndian>() {
-                        Ok(val) => data.push(val as f64),
-                        Err(_) => break,
-                    }
-                }
-            }
-            "<i4" => {
-                // 32-bit little-endian integer
-                while reader.position() < bytes.len() as u64 {
-                    match reader.read_i32::<LittleEndian>() {
-                        Ok(val) => data.push(val as f64),
-                        Err(_) => break,
-                    }
-                }
-            }
-            "<i8" => {
-                // 64-bit little-endian integer
-                while reader.position() < bytes.len() as u64 {
-                    match reader.read_i64::<LittleEndian>() {
-                        Ok(val) => data.push(val as f64),
-                        Err(_) => break,
-                    }
-                }
-            }
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "Unsupported dtype for coordinate data: {}",
-                    dtype
-                ));
-            }
-        }
-
-        Ok(data)
-    }
-
-    /// Try zarrs API approach 2: Simplified approach
-    fn try_zarrs_api_v2(&self, _variable: &Variable) -> Result<Vec<f64>> {
-        // This approach is currently not working due to API limitations
-        Err(anyhow::anyhow!(
-            "Alternative zarrs API approach not available"
-        ))
-    }
-
-    /// Fallback to manual reading for uncompressed data
-    fn fallback_to_manual_read(&self, variable: &Variable) -> Result<Vec<f64>> {
-        // Check if the variable has compression - if so, we can't handle it with this simple implementation
-        if variable.compressor.is_some() {
-            return Err(anyhow::anyhow!(
-                "Variable '{}' uses compression ('{}'), which could not be handled by the zarrs crate. \
-                This may be due to API version incompatibility or missing compression support.",
-                variable.name,
-                variable.compressor.as_ref().unwrap()
-            ));
-        }
-
-        // Build the path to the first chunk (0)
-        let chunk_path = if variable.path.is_empty() {
-            self.path.join("0")
-        } else {
-            self.path.join(&variable.path).join("0")
-        };
-
-        // Check if the chunk file exists
-        if !chunk_path.exists() {
-            return Err(anyhow::anyhow!(
-                "Chunk file not found: {}",
-                chunk_path.display()
-            ));
-        }
-
-        // Read the raw chunk data
-        let mut file = File::open(&chunk_path)
-            .with_context(|| format!("Failed to open chunk file: {}", chunk_path.display()))?;
-
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer)
-            .with_context(|| format!("Failed to read chunk file: {}", chunk_path.display()))?;
-
-        // Parse the data based on dtype
-        self.parse_coordinate_data(&buffer, &variable.dtype, variable.shape[0] as usize)
-    }
-
-    /// Parse binary data based on dtype (for uncompressed data only)
-    fn parse_coordinate_data(&self, buffer: &[u8], dtype: &str, size: usize) -> Result<Vec<f64>> {
-        let mut reader = std::io::Cursor::new(buffer);
-        let mut data = Vec::with_capacity(size);
-
-        match dtype {
-            "<f8" => {
-                // 64-bit little-endian float
-                for _ in 0..size {
-                    match reader.read_f64::<LittleEndian>() {
-                        Ok(val) => data.push(val),
-                        Err(_) => break,
-                    }
-                }
-            }
-            "<f4" => {
-                // 32-bit little-endian float
-                for _ in 0..size {
-                    match reader.read_f32::<LittleEndian>() {
-                        Ok(val) => data.push(val as f64),
-                        Err(_) => break,
-                    }
-                }
-            }
-            "<i4" => {
-                // 32-bit little-endian integer
-                for _ in 0..size {
-                    match reader.read_i32::<LittleEndian>() {
-                        Ok(val) => data.push(val as f64),
-                        Err(_) => break,
-                    }
-                }
-            }
-            "<i8" => {
-                // 64-bit little-endian integer
-                for _ in 0..size {
-                    match reader.read_i64::<LittleEndian>() {
-                        Ok(val) => data.push(val as f64),
-                        Err(_) => break,
-                    }
-                }
-            }
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "Unsupported dtype for coordinate data: {}",
-                    dtype
-                ));
-            }
-        }
-
-        Ok(data)
-    }
-
-    /// Load Zarr v3 metadata from zarr.json
+    /// Load Zarr v3 metadata from zarr.json and discover the group's children.
     async fn load_v3_metadata(&self) -> Result<ZarrMetadata> {
-        use crate::metadata::ZarrV3Root;
-
-        let zarr_json_path = self.path.join("zarr.json");
-        let data = fs::read(&zarr_json_path).with_context(|| {
-            format!("Failed to read zarr.json at '{}'", zarr_json_path.display())
-        })?;
-
-        let v3_root: ZarrV3Root =
-            serde_json::from_slice(&data).with_context(|| "Failed to parse zarr.json")?;
-
         let mut metadata = ZarrMetadata::new();
         metadata.zarr_format = 3;
-
-        // Handle root attributes
-        if let Some(attrs) = v3_root.attributes {
-            metadata.global_attributes = attrs.clone();
-            metadata.root_group.attributes = attrs;
-        }
-
-        // Check for consolidated metadata first
-        if let Some(consolidated) = v3_root.consolidated_metadata {
-            println!("Loaded consolidated metadata from zarr.json (Zarr v3)");
-            for (name, v3_array) in consolidated.metadata {
-                self.convert_v3_array_to_variable(&mut metadata, &name, v3_array)?;
-            }
-        } else {
-            // Fall back to hierarchical scanning for v3
-            println!("Scanning for individual zarr.json files (Zarr v3)...");
-            self.scan_v3_directory(&mut metadata, "", &self.path)?;
-        }
-
-        // Infer dimensions
+        self.scan_v3_directory(&mut metadata, "", &self.path)?;
         metadata.infer_dimensions();
-
         Ok(metadata)
     }
 
-    /// Recursively scan directory for Zarr v3 zarr.json files
     fn scan_v3_directory(
         &self,
         metadata: &mut ZarrMetadata,
-        current_path: &str,
-        fs_path: &Path,
+        path: &str,
+        directory: &Path,
     ) -> Result<()> {
-        use crate::metadata::ZarrV3ArrayMetadata;
+        let metadata_path = directory.join("zarr.json");
+        let data = match fs::read(&metadata_path) {
+            Ok(data) => data,
+            // Directories without metadata can represent implicit groups.
+            Err(err) if !path.is_empty() && err.kind() == ErrorKind::NotFound => {
+                return self.scan_v3_children(metadata, path, directory);
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to read '{}'", metadata_path.display()));
+            }
+        };
+        let node = serde_json::from_slice(&data)
+            .with_context(|| format!("Failed to parse '{}'", metadata_path.display()))?;
+        self.load_v3_node(metadata, path, node, Some(directory))
+    }
 
-        let entries = std::fs::read_dir(fs_path)
-            .context(format!("Failed to read directory: {}", fs_path.display()))?;
+    fn scan_v3_children(
+        &self,
+        metadata: &mut ZarrMetadata,
+        path: &str,
+        directory: &Path,
+    ) -> Result<()> {
+        let entries = fs::read_dir(directory)
+            .with_context(|| format!("Failed to read directory '{}'", directory.display()))?;
 
-        for entry in entries.flatten() {
-            let filename = entry.file_name().to_string_lossy().to_string();
+        for entry in entries {
+            let entry = entry?;
             let entry_path = entry.path();
-
-            // Skip hidden files and chunk data directories
-            if filename.starts_with('.') || filename == "c" {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("__") || !entry_path.is_dir() {
                 continue;
             }
 
-            if entry_path.is_dir() {
-                let zarr_json = entry_path.join("zarr.json");
-                if zarr_json.exists() {
-                    // Read and parse the zarr.json
-                    let data = fs::read(&zarr_json)?;
-                    let v3_array: ZarrV3ArrayMetadata = serde_json::from_slice(&data).context(
-                        format!("Failed to parse zarr.json at {}", zarr_json.display()),
-                    )?;
+            let child_path = if path.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{path}/{name}")
+            };
+            self.scan_v3_directory(metadata, &child_path, &entry_path)?;
+        }
+        Ok(())
+    }
 
-                    let var_path = if current_path.is_empty() {
-                        filename.clone()
-                    } else {
-                        format!("{}/{}", current_path, filename)
-                    };
-
-                    self.convert_v3_array_to_variable(metadata, &var_path, v3_array)?;
+    fn load_v3_node(
+        &self,
+        metadata: &mut ZarrMetadata,
+        path: &str,
+        node: ZarrV3Node,
+        directory: Option<&Path>,
+    ) -> Result<()> {
+        let (zarr_format, attributes, consolidated) = match node {
+            ZarrV3Node::Array(array) => {
+                anyhow::ensure!(
+                    array.zarr_format == 3,
+                    "Expected Zarr v3 array at '/{path}'"
+                );
+                if path.is_empty() {
+                    metadata.global_attributes = array.attributes.clone().unwrap_or_default();
                 }
+                return self.convert_v3_array_to_variable(metadata, path, *array);
+            }
+            ZarrV3Node::Group {
+                zarr_format,
+                attributes,
+                consolidated_metadata,
+            } => (
+                zarr_format,
+                attributes.unwrap_or_default(),
+                consolidated_metadata,
+            ),
+        };
+        anyhow::ensure!(zarr_format == 3, "Expected Zarr v3 group at '/{path}'");
 
-                // Recursively scan subdirectories
-                let child_path = if current_path.is_empty() {
-                    filename
-                } else {
-                    format!("{}/{}", current_path, filename)
-                };
-                self.scan_v3_directory(metadata, &child_path, &entry_path)?;
+        if path.is_empty() {
+            metadata.global_attributes = attributes.clone();
+            metadata.root_group.attributes = attributes;
+        } else {
+            metadata.groups.insert(
+                path.to_owned(),
+                Group {
+                    name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+                    path: path.to_owned(),
+                    attributes,
+                    children: Vec::new(),
+                },
+            );
+        }
+
+        if let Some(consolidated) = consolidated {
+            anyhow::ensure!(
+                consolidated.kind == "inline" || !consolidated.must_understand,
+                "Unsupported consolidated metadata kind '{}' at '/{path}'",
+                consolidated.kind
+            );
+            if consolidated.kind == "inline" {
+                if path.is_empty() {
+                    println!("Loaded consolidated metadata from zarr.json (Zarr v3)");
+                }
+                for (name, node) in consolidated.metadata {
+                    let child_path = if path.is_empty() {
+                        name
+                    } else {
+                        format!("{path}/{name}")
+                    };
+                    self.load_v3_node(metadata, &child_path, node, None)?;
+                }
+                return Ok(());
             }
         }
 
+        if let Some(directory) = directory {
+            if path.is_empty() {
+                println!("Scanning for individual zarr.json files (Zarr v3)...");
+            }
+            self.scan_v3_children(metadata, path, directory)?;
+        }
         Ok(())
     }
 
@@ -956,7 +833,11 @@ impl ZarrStore {
         path: &str,
         v3_array: crate::metadata::ZarrV3ArrayMetadata,
     ) -> Result<()> {
-        let variable_name = path.split('/').next_back().unwrap_or(path).to_string();
+        let variable_name = if path.is_empty() {
+            "root"
+        } else {
+            path.rsplit('/').next().unwrap_or(path)
+        };
 
         // Convert v3 data_type to v2 dtype format
         let dtype = self.convert_v3_datatype_to_v2(&v3_array.data_type);
@@ -971,13 +852,13 @@ impl ZarrStore {
         let compressor = codecs.iter().find(|c| *c != "bytes").cloned();
 
         // Prepare attributes - merge v3 attributes with dimension_names
-        let mut attributes = v3_array.attributes.clone().unwrap_or_default();
+        let mut attributes = v3_array.attributes.unwrap_or_default();
 
         // Add dimension_names as an attribute for easier processing
-        if let Some(ref dim_names) = v3_array.dimension_names {
-            let dim_values: Vec<AttributeValue> = dim_names
-                .iter()
-                .map(|s| AttributeValue::String(s.clone()))
+        if let Some(dim_names) = v3_array.dimension_names {
+            let dim_values = dim_names
+                .into_iter()
+                .map(|name| name.map_or(AttributeValue::Null, AttributeValue::String))
                 .collect();
             attributes.insert(
                 "dimension_names".to_string(),
@@ -985,29 +866,18 @@ impl ZarrStore {
             );
         }
 
-        let dimensions = v3_array
-            .shape
-            .iter()
-            .enumerate()
-            .map(|(i, &size)| Dimension {
-                name: format!("dim_{}", i),
-                size,
-                is_unlimited: false,
-            })
-            .collect();
-
         let variable = Variable {
-            name: variable_name,
-            path: path.to_string(),
+            name: variable_name.to_owned(),
+            path: path.to_owned(),
             dtype,
             shape: v3_array.shape,
             chunks,
             compressor,
-            fill_value: Some(AttributeValue::String("NaN".to_string())), // Simplified
+            fill_value: Some(serde_json::from_value(v3_array.fill_value)?),
             order: "C".to_string(),
             filters: vec![],
             attributes,
-            dimensions,
+            dimensions: Vec::new(),
         };
 
         metadata.variables.insert(path.to_string(), variable);

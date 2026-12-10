@@ -1,21 +1,36 @@
 mod cf;
-mod metadata;
-mod plot;
-mod store;
+mod file;
+mod netcdf;
+mod plot_axes;
+mod tabular;
 mod visualize;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use metadata::{AttributeValue, ZarrMetadata};
-use std::path::PathBuf;
+use file::FileFormat;
+use metadata::{AttributeValue, Variable, ZarrMetadata};
+use std::collections::HashMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::process;
 use store::ZarrStore;
+use zarr_dump::{metadata, plot, store};
+
+type ReadSubset<'a> = dyn Fn(&Variable, &[Range<u64>]) -> anyhow::Result<Vec<f64>> + 'a;
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArrayFormat {
+    Zarr,
+    Netcdf,
+}
 
 #[derive(Subcommand)]
 enum Command {
     /// Check CF conventions (metadata + light-touch coordinate checks)
     CfCheck {
-        /// Path to the Zarr store root directory
+        /// Path to a Zarr store or NetCDF file
         path: PathBuf,
     },
 }
@@ -23,34 +38,70 @@ enum Command {
 #[derive(Parser)]
 #[command(name = "zarr-dump")]
 #[command(version)]
-#[command(about = "A tool for summarizing Zarr stores")]
+#[command(about = "Inspect Zarr stores, NetCDF, Parquet, CSV, and TSV files")]
 #[command(arg_required_else_help = true)]
 #[command(subcommand_precedence_over_arg = true)]
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// Path to the Zarr store root directory (for the default dump/plot mode)
+    /// Path to a Zarr store directory or a supported data file
+    #[arg(value_name = "PATH")]
     path: Option<PathBuf>,
+
+    /// Select a file format explicitly (default: detect from signature or extension)
+    #[arg(long, global = true, value_enum)]
+    format: Option<FileFormat>,
 
     /// Disable colored output
     #[arg(long)]
     no_color: bool,
 
-    /// Show coordinate variable data values (like ncdump -c)
+    /// Show coordinate values from Zarr or NetCDF (like ncdump -c)
     #[arg(short = 'c', long = "coordinate-data")]
     coordinate_data: bool,
 
-    /// Plot a 2D slice of a variable in an interactive window
-    #[arg(long, value_name = "VAR")]
+    /// Plot an array variable (VAR) or two table columns (X_COLUMN,Y_COLUMN)
+    #[arg(long, value_name = "VAR_OR_COLUMNS")]
     plot: Option<String>,
+
+    /// Save PNGs or an animated GIF without opening a window
+    #[arg(long, value_name = "PATH", requires = "plot")]
+    output: Option<PathBuf>,
+
+    /// Frames per second for GIF output (default: 10)
+    #[arg(
+        long,
+        value_name = "RATE",
+        requires = "output",
+        allow_negative_numbers = true
+    )]
+    fps: Option<f64>,
+
+    /// Lower color limit for Zarr and NetCDF plots (default: slice minimum)
+    #[arg(
+        long,
+        value_name = "VALUE",
+        requires = "plot",
+        allow_negative_numbers = true
+    )]
+    vmin: Option<f64>,
+
+    /// Upper color limit for Zarr and NetCDF plots (default: slice maximum)
+    #[arg(
+        long,
+        value_name = "VALUE",
+        requires = "plot",
+        allow_negative_numbers = true
+    )]
+    vmax: Option<f64>,
 
     /// Dimensions to plot, formatted as 'dim_y,dim_x'
     #[arg(long, value_name = "DIM_Y,DIM_X", requires = "plot")]
     plot_dims: Option<String>,
 
-    /// Fixed indices for remaining dimensions, formatted as 'dim=index'
-    #[arg(long, value_name = "DIM=INDEX", requires = "plot")]
+    /// Select a fixed index or, with --output, a start:end range with an exclusive end
+    #[arg(long, value_name = "DIM=INDEX_OR_RANGE", requires = "plot")]
     slice: Vec<String>,
 }
 
@@ -71,169 +122,433 @@ async fn main() {
 async fn run() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    let (path, mode) = match &args.command {
-        Some(Command::CfCheck { path }) => (path.clone(), "cf-check"),
+    let (path, cf_check) = match &args.command {
+        Some(Command::CfCheck { path }) => (path.as_path(), true),
         None => (
             args.path
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("Missing Zarr store path"))?,
-            "default",
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Missing input path"))?,
+            false,
         ),
     };
 
-    // Validate that the path exists and is a directory
-    if !path.exists() {
-        return Err(anyhow::anyhow!(
-            "Zarr store path '{}' does not exist. Please provide a valid path to a Zarr store directory.",
-            path.display()
-        ));
+    let input = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            anyhow::bail!("Input path '{}' does not exist.", path.display());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("Failed to access '{}'", path.display()));
+        }
+    };
+
+    anyhow::ensure!(
+        args.plot.is_none() || !args.coordinate_data,
+        "--coordinate-data (-c) is not supported with --plot. Run the commands separately."
+    );
+    let has_color_limits = args.vmin.is_some() || args.vmax.is_some();
+    anyhow::ensure!(
+        !cf_check || !has_color_limits,
+        "--vmin and --vmax are only supported for array plots."
+    );
+    anyhow::ensure!(
+        !cf_check || args.output.is_none(),
+        "--output is only supported for plots."
+    );
+    let gif_output = args.output.as_deref().is_some_and(is_gif_output);
+    anyhow::ensure!(
+        args.fps.is_none() || gif_output,
+        "--fps requires a .gif output path."
+    );
+
+    if input.is_file() {
+        let format = args.format.map_or_else(|| FileFormat::detect(path), Ok)?;
+        if matches!(format, FileFormat::Netcdf) {
+            if cf_check || args.plot.is_some() {
+                let file = netcdf::open(path)?;
+                let metadata = netcdf::inspection_metadata(&file)?;
+                let read_subset = |variable: &Variable, ranges: &[Range<u64>]| {
+                    netcdf::read_subset(&file, variable, ranges)
+                };
+                return match args.plot.as_deref() {
+                    Some(plot_var) if !cf_check => plot_variable(
+                        &args,
+                        path,
+                        plot_var,
+                        &metadata,
+                        ArrayFormat::Netcdf,
+                        &read_subset,
+                    ),
+                    _ => print_cf_check(&metadata, ArrayFormat::Netcdf, &read_subset),
+                };
+            }
+        } else {
+            anyhow::ensure!(!cf_check, "cf-check requires a Zarr store or NetCDF file.");
+            anyhow::ensure!(
+                !args.coordinate_data,
+                "--coordinate-data requires a Zarr store or NetCDF file."
+            );
+            if let Some(columns) = &args.plot {
+                anyhow::ensure!(
+                    !gif_output,
+                    "GIF output is only supported for Zarr and NetCDF slice ranges."
+                );
+                anyhow::ensure!(
+                    !has_color_limits,
+                    "--vmin and --vmax are only supported for Zarr and NetCDF plots."
+                );
+                anyhow::ensure!(
+                    args.plot_dims.is_none() && args.slice.is_empty(),
+                    "Table plots use --plot X_COLUMN,Y_COLUMN. --plot-dims and --slice apply to array plots."
+                );
+                if let Some(output) = &args.output {
+                    ensure_separate_output(path, output)?;
+                }
+                return tabular::plot_file(format, path, columns, args.output.as_deref());
+            }
+        }
+        return format.dump(path, args.coordinate_data);
     }
 
-    if !path.is_dir() {
-        return Err(anyhow::anyhow!(
-            "Path '{}' is not a directory. Zarr stores must be directories containing .zarray, .zgroup, or .zmetadata files.",
-            path.display()
-        ));
-    }
+    anyhow::ensure!(
+        input.is_dir(),
+        "'{}' must be a regular file or a Zarr store directory.",
+        path.display()
+    );
+    anyhow::ensure!(
+        args.format.is_none(),
+        "--format applies to file inputs. Pass the Zarr store directory without --format."
+    );
 
     println!("Opening Zarr store: {}", path.display());
 
     // Create and load Zarr store
-    let store = ZarrStore::new(&path)?;
+    let store = ZarrStore::new(path)?;
     let metadata = store
         .load_metadata()
         .await
         .with_context(|| format!("Failed to load Zarr store from '{}'", path.display()))?;
 
-    if mode == "cf-check" {
-        let report = cf::cf_check(&store, &metadata).await?;
-        report.print();
-        if report.has_errors() {
-            return Err(anyhow::anyhow!("CF check failed"));
+    let read_subset =
+        |variable: &Variable, ranges: &[Range<u64>]| store.read_array_subset_f64(variable, ranges);
+    if cf_check {
+        print_cf_check(&metadata, ArrayFormat::Zarr, &read_subset)
+    } else if let Some(plot_var) = &args.plot {
+        plot_variable(
+            &args,
+            path,
+            plot_var,
+            &metadata,
+            ArrayFormat::Zarr,
+            &read_subset,
+        )
+    } else {
+        print_metadata_summary(&metadata, args.no_color, args.coordinate_data, &store).await
+    }
+}
+
+fn print_cf_check(
+    metadata: &ZarrMetadata,
+    format: ArrayFormat,
+    read_subset: &ReadSubset<'_>,
+) -> anyhow::Result<()> {
+    let report = cf::cf_check(metadata, format, read_subset);
+    report.print();
+    anyhow::ensure!(!report.has_errors(), "CF check failed");
+    Ok(())
+}
+
+fn plot_variable(
+    args: &Args,
+    input: &Path,
+    plot_var: &str,
+    metadata: &ZarrMetadata,
+    format: ArrayFormat,
+    read_subset: &ReadSubset<'_>,
+) -> anyhow::Result<()> {
+    let color_limits = visualize::ColorLimits::new(args.vmin, args.vmax)?;
+    let plot_dims = args
+        .plot_dims
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("--plot-dims is required when using --plot"))?;
+    let (dim_y, dim_x) = plot::parse_plot_dims(plot_dims)?;
+    let mut slices = HashMap::new();
+    let mut slice_ranges = Vec::new();
+    for (dim, index) in plot::parse_slice_arguments(&args.slice)? {
+        match index {
+            plot::SliceIndex::Single(index) => {
+                slices.insert(dim, index);
+            }
+            plot::SliceIndex::Range(range) => {
+                // Validate the largest selected index before writing any frames.
+                slices.insert(dim.clone(), range.end - 1);
+                slice_ranges.push((dim, range));
+            }
+        }
+    }
+    anyhow::ensure!(
+        slice_ranges.is_empty() || args.output.is_some(),
+        "A --slice range requires --output PATH."
+    );
+
+    let variables = &metadata.variables;
+    let requested = plot_var.trim();
+    let var_key = if variables.contains_key("")
+        && (requested == "/" || requested.eq_ignore_ascii_case("root"))
+    {
+        ""
+    } else {
+        requested.trim_start_matches('/')
+    };
+    let variable = variables.get(var_key).ok_or_else(|| {
+        let mut keys: Vec<&String> = variables.keys().collect();
+        keys.sort();
+        let shown = keys.len().min(20);
+        let preview = keys
+            .into_iter()
+            .take(shown)
+            .map(|k| if k.is_empty() { "root" } else { k.as_str() })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        anyhow::anyhow!(
+            "Variable '{}' not found in store. Available variables (first {}): {}",
+            plot_var,
+            shown,
+            preview
+        )
+    })?;
+
+    let select = |slices: &HashMap<String, u64>| {
+        plot::build_plot_selection(variable, &dim_y, &dim_x, slices)
+    };
+    let selection = select(&slices)?;
+    let read = |selection: &plot::PlotSelection| {
+        read_subset(variable, &selection.ranges)
+            .with_context(|| format!("Failed to read data for variable '{}'", plot_var))
+    };
+    let view = |selection: &plot::PlotSelection| visualize::ImageView {
+        width: selection.width,
+        height: selection.height,
+        stride_y: selection.stride_y,
+        stride_x: selection.stride_x,
+    };
+    if let Some(output) = &args.output {
+        let name = if var_key.is_empty() {
+            variable.name.as_str()
+        } else {
+            var_key
+        };
+        let value_label = colorbar_label(variable, format);
+        let labels = |selection: &plot::PlotSelection, slices: &HashMap<String, u64>| {
+            let fixed: Vec<_> = variable
+                .dimensions
+                .iter()
+                .filter_map(|dim| {
+                    slices
+                        .get(&dim.name)
+                        .map(|index| format!("{}={index}", dim.name))
+                })
+                .collect();
+            let title = if fixed.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name} ({})", fixed.join(", "))
+            };
+            let axes = plot_axes::for_slice(metadata, variable, selection, format, read_subset);
+            (title, axes)
+        };
+        if is_gif_output(output) {
+            anyhow::ensure!(
+                !slice_ranges.is_empty(),
+                "GIF output requires a --slice range."
+            );
+            ensure_separate_output(input, output)?;
+            let frames = slice_combinations(slices, &slice_ranges).map(move |slices| {
+                let selection = select(&slices)?;
+                let (title, axes) = labels(&selection, &slices);
+                Ok(visualize::AnimationFrame {
+                    title,
+                    axes,
+                    read: move || read(&selection),
+                })
+            });
+            return visualize::save_viridis_animation(
+                output,
+                args.fps.unwrap_or(10.0),
+                view(&selection),
+                &value_label,
+                color_limits,
+                frames,
+            );
+        }
+
+        let save =
+            |output: &Path, selection: &plot::PlotSelection, slices: &HashMap<String, u64>| {
+                ensure_separate_output(input, output)?;
+                let data = read(selection)?;
+                let (title, axes) = labels(selection, slices);
+                visualize::save_viridis_image(
+                    output,
+                    &data,
+                    view(selection),
+                    &title,
+                    &axes,
+                    &value_label,
+                    color_limits,
+                )
+            };
+        if slice_ranges.is_empty() {
+            return save(output, &selection, &slices);
+        }
+
+        for slices in slice_combinations(slices, &slice_ranges) {
+            let frame =
+                indexed_output_path(output, slice_ranges.iter().map(|(dim, _)| slices[dim]))?;
+            save(&frame, &select(&slices)?, &slices)
+                .with_context(|| format!("Failed to export '{}'", frame.display()))?;
         }
         return Ok(());
     }
 
-    if let Some(plot_var) = &args.plot {
-        if args.command.is_some() {
+    let data = read(&selection)?;
+    let view = view(&selection);
+    let title_base = format!(
+        "{}: {},{}",
+        if var_key.is_empty() { "root" } else { plot_var },
+        selection.dim_y_name,
+        selection.dim_x_name
+    );
+
+    let mut nav_dims = Vec::new();
+    for (i, dim) in variable.dimensions.iter().enumerate() {
+        if dim.name == dim_y || dim.name == dim_x {
+            continue;
+        }
+
+        let idx = *slices
+            .get(&dim.name)
+            .expect("slice indices should be validated by build_plot_selection");
+        let size = variable.shape[i];
+        if size == 0 {
             return Err(anyhow::anyhow!(
-                "Plotting is only supported in the default mode. Use `zarr-dump STORE --plot ...`, not a subcommand."
+                "Dimension '{}' has length 0 in variable '{}' (cannot navigate).",
+                dim.name,
+                variable.name
             ));
         }
-        if args.coordinate_data {
-            return Err(anyhow::anyhow!(
-                "--coordinate-data (-c) is not supported with --plot. Run the commands separately."
-            ));
-        }
 
-        let plot_dims = args
-            .plot_dims
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("--plot-dims is required when using --plot"))?;
-        let (dim_y, dim_x) = plot::parse_plot_dims(plot_dims)?;
-        let slices = plot::parse_slices(&args.slice)?;
+        nav_dims.push(visualize::SliceDimension {
+            name: dim.name.clone(),
+            index: idx,
+            max: size - 1,
+        });
+    }
 
-        let var_key = normalize_plot_variable_key(plot_var);
-        let variable = metadata.variables.get(&var_key).ok_or_else(|| {
-            let mut keys: Vec<&String> = metadata.variables.keys().collect();
-            keys.sort();
-            let shown = keys.len().min(20);
-            let preview = keys
-                .into_iter()
-                .take(shown)
-                .map(|k| if k.is_empty() { "root" } else { k.as_str() })
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            anyhow::anyhow!(
-                "Variable '{}' not found in store. Available variables (first {}): {}",
-                plot_var,
-                shown,
-                preview
-            )
-        })?;
-
-        let selection = plot::build_plot_selection(variable, &dim_y, &dim_x, &slices)?;
-        let data = store
-            .read_array_subset_f64(variable, &selection.ranges)
-            .with_context(|| format!("Failed to read data for variable '{}'", plot_var))?;
-
-        let title_base = format!(
-            "{}: {},{}",
-            if var_key.is_empty() { "root" } else { plot_var },
-            selection.dim_y_name,
-            selection.dim_x_name
-        );
-
-        let mut nav_dims = Vec::new();
-        for (i, dim) in variable.dimensions.iter().enumerate() {
-            if dim.name == dim_y || dim.name == dim_x {
-                continue;
-            }
-
-            let idx = *slices
-                .get(&dim.name)
-                .expect("slice indices should be validated by build_plot_selection");
-            let size = variable.shape[i];
-            if size == 0 {
-                return Err(anyhow::anyhow!(
-                    "Dimension '{}' has length 0 in variable '{}' (cannot navigate).",
-                    dim.name,
-                    variable.name
-                ));
-            }
-
-            nav_dims.push(visualize::SliceDimension {
-                name: dim.name.clone(),
-                index: idx,
-                max: size - 1,
-            });
-        }
-
-        let view = visualize::ImageView {
-            width: selection.width,
-            height: selection.height,
-            stride_y: selection.stride_y,
-            stride_x: selection.stride_x,
-        };
-
-        if nav_dims.is_empty() {
-            visualize::show_viridis_image(&title_base, &data, view)?;
-        } else {
-            println!(
-                "Navigation: Tab=next dim, ←/→ or ↑/↓=±1 (Shift=×10), PgUp/PgDn=±10 (Shift=×100), Home/End=min/max, Esc/q=quit"
-            );
-            visualize::show_viridis_image_with_navigation(
-                &title_base,
-                data,
-                view,
-                nav_dims,
-                |dims| {
-                    let slices: std::collections::HashMap<String, u64> =
-                        dims.iter().map(|d| (d.name.clone(), d.index)).collect();
-                    let selection = plot::build_plot_selection(variable, &dim_y, &dim_x, &slices)?;
-                    store.read_array_subset_f64(variable, &selection.ranges)
-                },
-            )?;
-        }
+    if nav_dims.is_empty() {
+        visualize::show_viridis_image(&title_base, &data, view, color_limits)?;
     } else {
-        if args.command.is_some() {
-            return Err(anyhow::anyhow!(
-                "This subcommand does not support metadata dump output."
-            ));
-        }
-        print_metadata_summary(&metadata, args.no_color, args.coordinate_data, &store).await?;
+        println!(
+            "Navigation: Tab=next dim, ←/→ or ↑/↓=±1 (Shift=×10), PgUp/PgDn=±10 (Shift=×100), Home/End=min/max, Esc/q=quit"
+        );
+        visualize::show_viridis_image_with_navigation(
+            &title_base,
+            data,
+            view,
+            nav_dims,
+            color_limits,
+            |dims| {
+                let slices: HashMap<String, u64> =
+                    dims.iter().map(|d| (d.name.clone(), d.index)).collect();
+                let selection = plot::build_plot_selection(variable, &dim_y, &dim_x, &slices)?;
+                read_subset(variable, &selection.ranges)
+            },
+        )?;
     }
 
     Ok(())
 }
 
-fn normalize_plot_variable_key(raw: &str) -> String {
-    let s = raw.trim();
-    if s == "/" || s.eq_ignore_ascii_case("root") {
-        return String::new();
+fn slice_combinations(
+    mut slices: HashMap<String, u64>,
+    ranges: &[(String, Range<u64>)],
+) -> impl Iterator<Item = HashMap<String, u64>> + Clone + '_ {
+    for (dim, range) in ranges {
+        slices.insert(dim.clone(), range.start);
     }
-    s.trim_start_matches('/').to_string()
+    let mut finished = false;
+    std::iter::from_fn(move || {
+        if finished {
+            return None;
+        }
+        let current = slices.clone();
+        // Advance the last range first and carry into earlier ranges as needed.
+        for (dim, range) in ranges.iter().rev() {
+            let index = slices.get_mut(dim).expect("ranged dimension is present");
+            *index += 1;
+            if *index < range.end {
+                return Some(current);
+            }
+            *index = range.start;
+        }
+        finished = true;
+        Some(current)
+    })
+}
+
+fn is_gif_output(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+}
+
+fn ensure_separate_output(input: &Path, output: &Path) -> anyhow::Result<()> {
+    if let Ok(target) = fs::canonicalize(output) {
+        let source = fs::canonicalize(input)
+            .with_context(|| format!("Failed to resolve '{}'", input.display()))?;
+        anyhow::ensure!(
+            source != target,
+            "--output must differ from the input path."
+        );
+    }
+    Ok(())
+}
+
+fn indexed_output_path(
+    output: &Path,
+    indices: impl Iterator<Item = u64>,
+) -> anyhow::Result<PathBuf> {
+    let stem = if output
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        output.file_stem()
+    } else {
+        output.file_name()
+    };
+    let mut name = stem
+        .context("--output must include a filename.")?
+        .to_os_string();
+    for index in indices {
+        name.push(format!("_{index}"));
+    }
+    name.push(".png");
+    Ok(output.with_file_name(name))
+}
+
+fn colorbar_label(variable: &Variable, format: ArrayFormat) -> String {
+    if matches!(format, ArrayFormat::Zarr)
+        && ["scale_factor", "add_offset"]
+            .iter()
+            .any(|key| variable.attributes.contains_key(*key))
+    {
+        return "Stored value".into();
+    }
+    match variable.attributes.get("units") {
+        Some(AttributeValue::String(units)) if !units.trim().is_empty() => {
+            format!("Value ({})", units.trim())
+        }
+        _ => "Value".into(),
+    }
 }
 
 async fn print_metadata_summary(
@@ -535,16 +850,8 @@ impl NetCdfFormatter {
         metadata: &ZarrMetadata,
         store: &ZarrStore,
     ) -> anyhow::Result<()> {
-        // Identify coordinate variables (1D variables that match dimension names)
-        let coordinate_vars: Vec<(&String, &metadata::Variable)> = metadata
-            .variables
-            .iter()
-            .filter(|(_, var)| {
-                // A coordinate variable is typically 1D and its name matches a dimension
-                var.dimensions.len() == 1
-                    && metadata.dimensions.contains_key(&var.dimensions[0].name)
-            })
-            .collect();
+        let mut coordinate_vars = cf::find_coordinate_variables(metadata);
+        coordinate_vars.sort_by_key(|(path, _)| *path);
 
         if coordinate_vars.is_empty() {
             return Ok(());

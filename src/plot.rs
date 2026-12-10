@@ -31,27 +31,67 @@ pub fn parse_plot_dims(raw: &str) -> Result<(String, String)> {
     Ok((parts[0].to_string(), parts[1].to_string()))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SliceIndex {
+    Single(u64),
+    Range(Range<u64>),
+}
+
 pub fn parse_slices(values: &[String]) -> Result<HashMap<String, u64>> {
-    let mut slices: HashMap<String, u64> = HashMap::new();
+    parse_slice_arguments(values)?
+        .into_iter()
+        .map(|(name, index)| match index {
+            SliceIndex::Single(index) => Ok((name, index)),
+            SliceIndex::Range(_) => bail!("Expected a single index for dimension '{}'.", name),
+        })
+        .collect()
+}
+
+pub fn parse_slice_arguments(values: &[String]) -> Result<Vec<(String, SliceIndex)>> {
+    let mut dimensions = HashSet::new();
+    let mut slices = Vec::with_capacity(values.len());
 
     for raw in values {
-        let (name, index_str) = raw
-            .split_once('=')
-            .ok_or_else(|| anyhow!("Invalid --slice '{}'. Expected 'dim=index'.", raw))?;
-
+        let invalid = || {
+            anyhow!(
+                "Invalid --slice '{}'. Expected 'dim=index' or 'dim=start:end'.",
+                raw
+            )
+        };
+        let (name, index_str) = raw.split_once('=').ok_or_else(invalid)?;
         let name = name.trim();
         let index_str = index_str.trim();
         if name.is_empty() || index_str.is_empty() {
-            bail!("Invalid --slice '{}'. Expected 'dim=index'.", raw);
+            return Err(invalid());
         }
 
-        let index: u64 = index_str
-            .parse()
-            .with_context(|| format!("Invalid index in --slice '{}'. Expected an integer.", raw))?;
+        let index = if let Some((start, end)) = index_str.split_once(':') {
+            let bound = |value: &str| {
+                value.trim().parse::<u64>().with_context(|| {
+                    format!(
+                        "Invalid range in --slice '{}'. Expected two nonnegative integer bounds.",
+                        raw
+                    )
+                })
+            };
+            let (start, end) = (bound(start)?, bound(end)?);
+            if start >= end {
+                bail!(
+                    "Invalid range in --slice '{}'. Start must be less than end.",
+                    raw
+                );
+            }
+            SliceIndex::Range(start..end)
+        } else {
+            SliceIndex::Single(index_str.parse().with_context(|| {
+                format!("Invalid index in --slice '{}'. Expected an integer.", raw)
+            })?)
+        };
 
-        if slices.insert(name.to_string(), index).is_some() {
+        if !dimensions.insert(name) {
             bail!("Duplicate --slice provided for dimension '{}'.", name);
         }
+        slices.push((name.to_owned(), index));
     }
 
     Ok(slices)
@@ -271,6 +311,32 @@ mod tests {
         assert!(parse_slices(&["time".to_string()]).is_err());
         assert!(parse_slices(&["time=".to_string()]).is_err());
         assert!(parse_slices(&["=0".to_string()]).is_err());
+    }
+
+    #[test]
+    fn parses_slice_ranges_and_fixed_indices_in_argument_order() {
+        let slices = parse_slice_arguments(&["time=2:12".into(), "level=3".into()]).unwrap();
+        assert_eq!(
+            slices,
+            [
+                ("time".into(), SliceIndex::Range(2..12)),
+                ("level".into(), SliceIndex::Single(3)),
+            ]
+        );
+        for invalid in [
+            "time=:2",
+            "time=1:",
+            "time=-1:2",
+            "time=0:2:1",
+            "time=1:1",
+            "time=2:1",
+        ] {
+            assert!(
+                parse_slice_arguments(&[invalid.into()]).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(parse_slice_arguments(&["time=0:2".into(), "time=0".into()]).is_err());
     }
 
     #[test]
