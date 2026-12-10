@@ -1,3 +1,4 @@
+use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -507,5 +508,288 @@ fn test_dimension_inference_integration() {
             .iter()
             .any(|line| line.contains("x = 50") && !line.contains("UNLIMITED")),
         "x dimension should not be unlimited"
+    );
+}
+
+fn write_json(root: &Path, key: &str, value: &Value) {
+    let path = root.join(key);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+}
+
+fn dump(root: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+        .arg(root)
+        .arg("--no-color")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn cf_report(root: &Path) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_zarr-dump"))
+        .arg("cf-check")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn v3_array(shape: &[u64], dimension_names: Value) -> Value {
+    json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": shape,
+        "data_type": "float64",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": shape}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": 0.0,
+        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+        "dimension_names": dimension_names,
+    })
+}
+
+fn v2_array(length: u64, chunk_length: u64, dtype: &str) -> Value {
+    json!({
+        "zarr_format": 2,
+        "shape": [length],
+        "chunks": [chunk_length],
+        "dtype": dtype,
+        "fill_value": -9999,
+        "compressor": null,
+        "filters": null,
+        "order": "C",
+    })
+}
+
+#[tokio::test]
+async fn v3_root_array_preserves_unnamed_axis_and_exposes_data() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let mut array = v3_array(&[2, 3], json!([null, "x"]));
+    array["attributes"] = json!({"units": "K"});
+    write_json(root, "zarr.json", &array);
+    fs::create_dir_all(root.join("c/0")).unwrap();
+    let bytes: Vec<_> = [1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    fs::write(root.join("c/0/0"), bytes).unwrap();
+
+    let stdout = dump(root, &[]);
+    assert!(stdout.contains("dim_0 = 2 ;"), "{stdout}");
+    assert!(stdout.contains("x = 3 ;"), "{stdout}");
+    assert!(stdout.contains("double root(dim_0, x) ;"), "{stdout}");
+    assert!(stdout.contains(r#"root:units = "K""#), "{stdout}");
+
+    let report = cf_report(root);
+    assert!(!report.contains("contains invalid entries"), "{report}");
+
+    // The plot entry point uses the same key and subset reader for root arrays.
+    let store = zarr_dump::ZarrStore::new(root).unwrap();
+    let metadata = store.load_metadata().await.unwrap();
+    let variable = &metadata.variables[""];
+    let selection = zarr_dump::plot::build_plot_selection(
+        variable,
+        "dim_0",
+        "x",
+        &std::collections::HashMap::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .read_array_subset_f64(variable, &selection.ranges)
+            .unwrap(),
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    );
+}
+
+#[test]
+fn v3_nested_groups_work_with_hierarchical_and_consolidated_metadata() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let group = json!({"zarr_format": 3, "node_type": "group"});
+    let ocean = json!({"zarr_format": 3, "node_type": "group", "attributes": {"region": "ocean"}});
+    let temperature = v3_array(&[2, 3], json!(["y", "x"]));
+    let c = v3_array(&[4], json!(["z"]));
+    write_json(root, "zarr.json", &group);
+    write_json(root, "ocean/zarr.json", &ocean);
+    write_json(root, "ocean/temperature/zarr.json", &temperature);
+    write_json(root, "c/zarr.json", &c);
+
+    let check_dump = |root| {
+        let stdout = dump(root, &[]);
+        assert!(stdout.contains("double temperature(y, x) ;"), "{stdout}");
+        assert!(stdout.contains("double c(z) ;"), "{stdout}");
+        assert!(stdout.contains("ocean/temperature"), "{stdout}");
+    };
+    check_dump(root);
+
+    let consolidated_dir = TempDir::new().unwrap();
+    let consolidated_root = consolidated_dir.path();
+    let mut consolidated = group;
+    consolidated["consolidated_metadata"] = json!({
+        "kind": "inline",
+        "must_understand": false,
+        "metadata": {"ocean": ocean, "ocean/temperature": temperature, "c": c},
+    });
+    write_json(consolidated_root, "zarr.json", &consolidated);
+    check_dump(consolidated_root);
+}
+
+#[test]
+fn unnamed_axes_keep_independent_lengths_and_avoid_explicit_names() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    write_json(root, ".zgroup", &json!({"zarr_format": 2}));
+    write_json(root, "pressure/.zarray", &v2_array(5, 5, "<f8"));
+    write_json(root, "temperature/.zarray", &v2_array(3, 3, "<f8"));
+    write_json(root, "explicit/.zarray", &v2_array(9, 9, "<f8"));
+    write_json(
+        root,
+        "explicit/.zattrs",
+        &json!({"_ARRAY_DIMENSIONS": ["dim_0"]}),
+    );
+
+    let stdout = dump(root, &[]);
+    assert!(stdout.contains("dim_0 = 9 ;"), "{stdout}");
+    assert!(stdout.contains("dim_0_2 = 5 ;"), "{stdout}");
+    assert!(stdout.contains("dim_0_3 = 3 ;"), "{stdout}");
+    assert!(stdout.contains("double pressure(dim_0_2) ;"), "{stdout}");
+    assert!(stdout.contains("double temperature(dim_0_3) ;"), "{stdout}");
+    assert!(!stdout.contains("UNLIMITED"), "{stdout}");
+}
+
+#[test]
+fn empty_v2_root_group_is_a_valid_store() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    write_json(root, ".zgroup", &json!({"zarr_format": 2}));
+    write_json(root, ".zattrs", &json!({"title": "Empty group"}));
+    let stdout = dump(root, &[]);
+    assert!(stdout.contains(r#":title = "Empty group""#), "{stdout}");
+}
+
+#[test]
+fn coordinate_dump_uses_typed_reads_and_excludes_noncoordinates() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let x = v2_array(4, 2, "<i2");
+    let y = v2_array(3, 3, ">i4");
+    let temperature = v2_array(4, 4, "<f8");
+    let x_attrs = json!({"_ARRAY_DIMENSIONS": ["x"], "units": "m"});
+    let y_attrs = json!({"_ARRAY_DIMENSIONS": ["y"], "units": "m"});
+    let temperature_attrs = json!({"_ARRAY_DIMENSIONS": ["x"], "units": "K"});
+    let group = json!({"zarr_format": 2});
+    let attrs = json!({"Conventions": "CF-1.8"});
+    write_json(root, ".zgroup", &group);
+    write_json(root, ".zattrs", &attrs);
+    write_json(root, "x/.zarray", &x);
+    write_json(root, "y/.zarray", &y);
+    write_json(root, "temperature/.zarray", &temperature);
+    write_json(root, "x/.zattrs", &x_attrs);
+    write_json(root, "y/.zattrs", &y_attrs);
+    write_json(root, "temperature/.zattrs", &temperature_attrs);
+    let x_first: Vec<_> = [0_i16, 0].into_iter().flat_map(i16::to_le_bytes).collect();
+    let x_last: Vec<_> = [1_i16, 2].into_iter().flat_map(i16::to_le_bytes).collect();
+    let y_chunk: Vec<_> = [-3_i32, 2, 513]
+        .into_iter()
+        .flat_map(i32::to_be_bytes)
+        .collect();
+    fs::write(root.join("x/0"), x_first).unwrap();
+    fs::write(root.join("x/1"), x_last).unwrap();
+    fs::write(root.join("y/0"), y_chunk).unwrap();
+
+    let check_dump = || {
+        let stdout = dump(root, &["-c"]);
+        let (_, data) = stdout.split_once("data:\n").unwrap();
+        assert!(data.contains("x = 0, 0, 1, 2 ;"), "{data}");
+        assert!(data.contains("y = -3, 2, 513 ;"), "{data}");
+        assert!(!data.contains("temperature ="), "{data}");
+    };
+    check_dump();
+
+    let report = cf_report(root);
+    assert!(
+        report.contains("Coordinate 'x' is not monotonic"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Coordinate 'y' appears monotonic increasing"),
+        "{report}"
+    );
+
+    write_json(
+        root,
+        ".zmetadata",
+        &json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": group, ".zattrs": attrs,
+                "x/.zarray": x, "x/.zattrs": x_attrs,
+                "y/.zarray": y, "y/.zattrs": y_attrs,
+                "temperature/.zarray": temperature, "temperature/.zattrs": temperature_attrs,
+            }
+        }),
+    );
+    fs::remove_file(root.join("x/.zarray")).unwrap();
+    fs::remove_file(root.join("y/.zarray")).unwrap();
+    check_dump();
+}
+
+#[test]
+fn cf_check_uses_the_v3_fill_value_for_unwritten_chunks() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    write_json(
+        root,
+        "zarr.json",
+        &json!({
+            "zarr_format": 3, "node_type": "group", "attributes": {"Conventions": "CF-1.8"},
+        }),
+    );
+    let mut latitude = v3_array(&[2, 4], json!(["y", "x"]));
+    latitude["data_type"] = json!("float32");
+    latitude["chunk_grid"]["configuration"]["chunk_shape"] = json!([2, 2]);
+    latitude["fill_value"] = json!(-9999.1);
+    latitude["attributes"] = json!({"units": "degrees_north", "standard_name": "latitude"});
+    write_json(root, "lat/zarr.json", &latitude);
+    let mut temperature = v3_array(&[2, 4], json!(["y", "x"]));
+    temperature["attributes"] = json!({"coordinates": "lat"});
+    write_json(root, "temperature/zarr.json", &temperature);
+
+    fs::create_dir_all(root.join("lat/c/0")).unwrap();
+    let write_lat_chunk = |latitude: f32| {
+        let bytes: Vec<_> = [45.0, 60.0, 40.0, latitude]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        fs::write(root.join("lat/c/0/0"), bytes).unwrap();
+    };
+    write_lat_chunk(65.0);
+    let report = cf_report(root);
+    assert!(
+        !report.contains("Skipping Latitude range check"),
+        "{report}"
+    );
+    assert!(!report.contains("looks out of bounds"), "{report}");
+
+    write_lat_chunk(95.0);
+    let report = cf_report(root);
+    assert!(
+        report.contains("sample range [40.000000, 95.000000]"),
+        "{report}"
     );
 }

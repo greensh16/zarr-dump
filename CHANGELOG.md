@@ -33,6 +33,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed binary stripping for cross-platform builds
 - Resolved cross-compilation issues for ARM64 targets
 
+## [2.1.0] - 2026-12-10
+
+### Added
+
+- NetCDF metadata inspection, 1D coordinate dumps, CF checks, and 2D slice plots with decoded values and missing-value masking.
+- Parquet, CSV, and TSV metadata inspection and scatter plots from selected numeric columns.
+- Headless PNG export for array and table plots. Array exports include coordinate-based axes and a Viridis color bar with units when available.
+- Batch PNG and looping GIF export for Zarr and NetCDF slice ranges, with fixed color limits, a shared automatic GIF scale, and a configurable GIF frame rate.
+- GitHub Pages documentation with CLI examples and sample exports.
+
 ## [0.1.0] - 2024-08-09
 
 ### Added

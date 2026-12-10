@@ -1,0 +1,15 @@
+netcdf stations {
+dimensions:
+    time = UNLIMITED ;
+    station = 2 ;
+variables:
+    int time(time) ;
+        time:units = "days since 2000-01-01" ;
+    float temperature(time, station) ;
+        temperature:units = "K" ;
+    :title = "Station observations" ;
+    :Conventions = "CF-1.8" ;
+data:
+    time = 0, 1 ;
+    temperature = 280, 281, 282, 283 ;
+}
