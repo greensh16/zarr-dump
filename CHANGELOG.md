@@ -16,7 +16,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Workflow caching for faster CI builds using `Swatinem/rust-cache@v2`
 
 ### Changed
-- Renamed the CLI to `hpc-inspect`. Source installs and new release archives also include `zarr-dump` for existing scripts.
 - **BREAKING**: Modernized GitHub Actions workflows using current best practices
 - Updated to use `actions/checkout@v4` and `dtolnay/rust-toolchain@stable`
 - Improved release workflow with proper permissions and matrix build strategy
@@ -33,6 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Corrected release workflow permissions and tag reference handling
 - Fixed binary stripping for cross-platform builds
 - Resolved cross-compilation issues for ARM64 targets
+
+## [2.2.0] - 2026-12-10
+
+### Changed
+
+- Renamed the primary CLI to `hpc-inspect`. Source installs and Linux x86-64 and macOS Apple Silicon release archives also include `zarr-dump` for existing scripts.
+- Updated the project documentation and command examples to use the `hpc-inspect` name.
 
 ## [2.1.0] - 2026-12-10
 
